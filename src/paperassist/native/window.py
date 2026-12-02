@@ -235,6 +235,7 @@ class MainWindow(QMainWindow):
         self.outline = OutlinePanel()
         self.outline.navigate.connect(lambda page, y: self.tab() and self.tab().main.view.goto(page, y))
         self.details = ReferencesPanel(self.workspace)
+        self.details.ocr_requested.connect(self.start_ocr)
         self.details.open_requested.connect(self.open_library_document_in_quick_view)
         self.comments = CommentsController(self)
         self.detail_switch = DetailsPanel(self.details, self.comments.panel)
@@ -845,11 +846,8 @@ class MainWindow(QMainWindow):
                 else:
                     pane.find_bar._sync_ocr_button()
         if status == "completed":
-            if not result.get("cache_hit") and result.get("pages_recognized", 0) > 0:
-                if document_id == self.details.document_id:
-                    self.details.analyze(document_id)
-                else:
-                    self.details.evict(document_id)
+            if result.get("pages_recognized", 0) > 0 or self.details.loaded.get(document_id, {}).get("body_ocr_pending"):
+                self.details.analyze(document_id)
             if result.get("cache_hit"):
                 message = "Offline OCR ready from cache."
             else:

@@ -136,7 +136,7 @@ APJ_HEADER = re.compile(r'\bThe Astrophysical Journal\s*(Letters|Supplement(?: S
 NAME_LETTER = r"[^\W\d_][\u0300-\u036f]*"
 _NAME_WORD = rf"(?:{NAME_LETTER})+"
 _HYPHENATED_NAME = rf"{_NAME_WORD}(?:[-'’]{_NAME_WORD})*"
-SURNAME = rf"{_HYPHENATED_NAME}(?:\s+{_HYPHENATED_NAME})*"
+SURNAME = rf"(?:St\.\s+)?{_HYPHENATED_NAME}(?:\s+{_HYPHENATED_NAME})*"
 
 
 def journal_code(name):
@@ -253,7 +253,7 @@ def squash(text):
 
 
 SPACING_ACCENT = re.compile(r'\s*([´¨˜ˆˇ˚¸])\s*([A-Za-zı])')
-COMBINING = {'´': '\u0301', '¨': '\u0308', '˜': '\u0303', 'ˆ': '\u0302', 'ˇ': '\u030c', '˚': '\u030a', '¸': '\u0327'}
+COMBINING = {'`': '\u0300', '´': '\u0301', '¨': '\u0308', '˜': '\u0303', 'ˆ': '\u0302', 'ˇ': '\u030c', '˚': '\u030a', '¸': '\u0327'}
 
 
 _SUP_PRESERVED = re.compile(r'[^⁰¹²³⁴⁵⁶⁷⁸⁹⁻˒]+')
@@ -261,8 +261,9 @@ _SUP_PRESERVED = re.compile(r'[^⁰¹²³⁴⁵⁶⁷⁸⁹⁻˒]+')
 
 def clean_text(text):
     """Repair detached accents ("M¨ uller"), ligatures and line-end hyphenated names."""
+    text = re.sub(r'(?<=[^\W\d_])\x02(?=[^\W\d_])', '', text or '')
     joined = SPACING_ACCENT.sub(lambda m: m.group(2).replace('ı', 'i') + COMBINING[m.group(1)], text or '')
-    joined = re.sub(r'(?<=[^\W\d_])`([AEIOUaeiou])\b', r'\1' + '\u0300', joined)
+    joined = re.sub(r'(?<=[^\W\d_])`([AEIOUaeiou])', r'\1' + '\u0300', joined)
     # Preserve Unicode superscripts so NFKC does not flatten citations like "text¹⁻³" into "text1−3".
     normalized = _SUP_PRESERVED.sub(lambda m: unicodedata.normalize('NFKC', m.group()), joined)
     return re.sub(r'(?<=[^\W\d_])-\n(?=[a-z])', '', normalized)
@@ -299,7 +300,7 @@ def first_surname(authors):
 
 
 _INITIAL_SEQ = r'(?:[^\W\d_]{1,2}\.(?:\s*-?\s*[^\W\d_]{1,2}\.)*\s*)+'
-_INITIAL_AUTHOR = re.compile(rf'\s*({SURNAME})(?:,\s*(?:[JS]r\.,?\s*)?|\s+){_INITIAL_SEQ}(?=[,.\s]|$)')
+_INITIAL_AUTHOR = re.compile(rf'\s*({SURNAME})(?:,\s*(?:[JS]r\.,?\s*)?|\s+){_INITIAL_SEQ}(?=[:,.\s]|$)')
 
 
 def _valid_surname(name):
@@ -307,13 +308,65 @@ def _valid_surname(name):
     return bool(words) and (words[0][0].isupper() or (words[0].lower() in PARTICLES and len(words) > 1 and words[-1][0].isupper()))
 
 
+_PARTICLE = '(?i:' + '|'.join(sorted(PARTICLES, key=len, reverse=True)) + ')'
+# "M.H. Acuña", "J.-L. Bougeret", "O.C. St. Cyr": initials first, then the surname. The lookahead keeps
+# the words after the last author ("D. Webb, Space Sci. Rev.") from being read as a longer surname.
+INITIALS_FIRST_AUTHOR = re.compile(
+    rf"(?:[A-Z]\.\s?-?\s?){{1,5}}((?:(?:St\.|{_PARTICLE})\s+)*{_HYPHENATED_NAME}(?:\s+(?![a-zß-öø-ÿ]){_HYPHENATED_NAME})?)"
+    r"(?=\s*[,;&(.]|\s+(?:and|et)\b|\s*$)")
+_AUTHOR_SEPARATOR = re.compile(r'\s*,?\s*(?:(?:and|&)\s+)?')
+
+
+def _initials_first_surnames(text):
+    found, pos = [], 0
+    while (m := INITIALS_FIRST_AUTHOR.match(text, _AUTHOR_SEPARATOR.match(text, pos).end())) and _valid_surname(m[1]):
+        found.append(m[1])
+        pos = m.end()
+    return found
+
+
+def _full_name_surnames(raw):
+    """Fallback surname list for unnumbered "First Last, First Last" bibliographies."""
+    head = re.split(r'(?<![A-Z])\.\s+', unicodedata.normalize('NFKC', raw), maxsplit=1)[0]
+    head = re.sub(r'^\s*(?:\[\d+\]|\d+\.)\s*', '', head)
+    head = re.sub(r'\bet\s+al\.?.*$', '', head, flags=re.I)
+    head = re.sub(r',?\s*(?:19|20)\d\d[a-z]?\b.*$', '', head).strip(' .,;')
+    if not head:
+        return []
+    found = []
+    for seg in re.split(r'\s*(?:,\s*(?:&|\band\b)|[;&]|\band\b|,)\s*', head):
+        tokens = [tok for tok in seg.strip().split() if tok]
+        if not 2 <= len(tokens) <= 5:
+            return []
+        for idx, tok in enumerate(tokens):
+            if any(ch.isdigit() for ch in tok):
+                return []
+            if len(tok) <= 2 and tok.endswith('.') and tok[0].isupper():
+                continue
+            if len(tok) == 1 and tok.isupper() and idx > 0:
+                continue
+            if idx > 0 and tok.rstrip('.').lower() in (PARTICLES | {'ben', 'al'}):
+                continue
+            if not tok[0].isupper():
+                return []
+        if surname := first_surname(seg):
+            found.append(surname)
+    return found
+
+
 def surnames(raw):
     """Author surnames listed before the year, in order."""
+    if names := _initials_first_surnames(re.sub(r'^\s*(?:\[\d+\]|\d+\.)\s*', '', unicodedata.normalize('NFKC', raw))):
+        return names
     head = re.split(r'\b(?:19|20)\d{2}[a-z]?\b', unicodedata.normalize('NFKC', raw), maxsplit=1)[0]
     head = re.sub(r'^\s*(?:\[\d+\]|\d+\.)\s*', '', head)
     head = re.sub(r'\bet\s+al\.?.*$', '', head, flags=re.I).strip()
     if not head:
         return []
+    # In "Alpha, A, Beta, B.: 2001" the colon explicitly ends the author list.
+    colon_list = head.endswith(':')
+    if colon_list:
+        head = re.sub(r'(,\s*)([A-Z])(?=,)', r'\1\2.', head[:-1])
     clauses = [c.strip() for c in re.split(r'\s*(?:,\s*(?:&|\band\b)|[;&]|\band\b)\s*', head) if c.strip()]
     found = []
     for clause in clauses:
@@ -323,6 +376,10 @@ def surnames(raw):
                 pos += 1
             m = _INITIAL_AUTHOR.match(clause, pos)
             if not m:
+                # A coauthor can appear without initials immediately before "and".
+                remaining = clause[pos:].strip()
+                if colon_list and pos and re.fullmatch(SURNAME, remaining) and _valid_surname(remaining):
+                    found.append(remaining)
                 break
             name = m.group(1).strip()
             if _valid_surname(name):
@@ -337,17 +394,24 @@ def surnames(raw):
         trimmed = re.split(r'(?<=[^\W\d_]{2})\.\s+', clause, maxsplit=1)[0].rstrip('., ')
         parts = [p.strip() for p in trimmed.split(',') if p.strip()]
         if len(parts) < 2 or len(parts) % 2:
-            return []
+            given_names = []
+            break
         for idx, part in enumerate(parts):
             words = part.split()
             if not words or len(words) > 3 or any(any(ch.isdigit() or ch == '.' for ch in w) for w in words):
-                return []
+                given_names = []
+                break
             if idx % 2 == 0 and not _valid_surname(part):
-                return []
+                given_names = []
+                break
             if idx % 2 == 1 and not all(w[0].isupper() or w.lower() in PARTICLES for w in words):
-                return []
-        given_names.extend(parts[0::2])
-    return given_names
+                given_names = []
+                break
+        else:
+            given_names.extend(parts[0::2])
+            continue
+        break
+    return given_names or _full_name_surnames(raw)
 
 
 def pdf_name(surname, year, fingerprint=None):

@@ -14,7 +14,7 @@ IGNORED = set("\u00ad\u2010\u2011\u2012\u2013\u2014\u2015\u2212-`¨¯´¸ˆ˘˙�
 
 def bibliography_destination(name):
     """Recognize explicit bibliography targets without treating figure or affiliation links as citations."""
-    return bool(name and re.search(r"(?:^|[._:-])(?:bib|ref|cite)(?:[._:\d-]|$)|bib\d+$", name, re.I))
+    return bool(name and re.search(r"(?:^|[._:-])(?:bib|ref|cite)(?:[._:\d-]|$)|bib\d+$|^apj[ls]?\d+r\d+$", name, re.I))
 
 
 def visible_chars(text):
@@ -203,7 +203,7 @@ def citation_matches(refs, text, destination=None):
         named = [ref for ref in refs if destination in ref.get("destinations", [])]
         if named:
             return named
-        if re.search(r"(?:^|[._:-])(?:fig(?:ure)?|sec(?:tion)?|eq(?:uation)?|table|tab)(?=[._:\d-]|$)",
+        if re.search(r"(?:^|[._:-])(?:fig(?:ure)?|sec(?:tion)?|eq(?:uation)?|table|tab)\*?(?=[._:\d-]|$)",
                      destination, re.I):
             return []
     raw_text = text.strip()
@@ -243,23 +243,34 @@ def citation_matches(refs, text, destination=None):
             nums = citation_numbers(group)
             if nums and all(1 <= n <= max_entry and not (1900 <= n <= 2099) for n in nums):
                 return _numeric_refs(refs, nums)
-    author_year = re.fullmatch(r"\(?([^\d()]+?)\s*[.,]?\s+\(?(19\d{2}[a-z]?|20\d{2}[a-z]?)\)?\)?", text, re.I)
+    if alias := re.fullmatch(r'[Pp]aper\s+([IVXL]+)', text):
+        return [ref for ref in refs if ref.get('printed_alias') == alias[1]]
+    return _author_year_matches(refs, text)
+
+
+def _author_year_matches(refs, text):
+    text = text.strip().rstrip('.,;')
+    year_token = r'(?:1[89]|20)\d{2}[a-z]?'
+    year_list = rf'{year_token}(?:\s*[,;]\s*{year_token})*'
+    author_year = (re.fullmatch(rf'([^()\[\]]+?)\s*\[\s*({year_list})\s*\]', text, re.I)
+                   or re.fullmatch(rf'\(?((?!\d)[^()\[\]]+?)\s*[.,]?\s+\(?({year_list})\)?\)?', text, re.I))
     if not author_year:
         return []
-    cited = re.sub(r'\s+et\s+al\.?$', '', author_year[1].rstrip(',. '), flags=re.I)
+    cited = re.sub(r',?\s+et\s+al\.?$', '', author_year[1].rstrip(',. '), flags=re.I)
+    years = re.split(r'\s*[,;]\s*', author_year[2].casefold())
     cited_names = [name for name in re.split(r'\s*(?:,\s*(?:&|\band\b)\s*|&|\band\b|,)\s*', cited, flags=re.I) if name]
     found = []
     for ref in refs:
         authors = str(ref.get('authors') or '')
         names = surnames(str(ref.get('raw') or authors)) or [first_surname(part) for part in re.split(r';|&|\band\b', authors, flags=re.I)]
-        year = str(ref.get('year') or '')
+        year = str(ref.get('citation_year') or ref.get('year') or '')
         raw_year = re.search(r'\b(?:19|20)\d{2}[a-z]?\b', str(ref.get('raw') or ''), re.I)
-        if len(year) == 4 and raw_year and raw_year[0][:4] == year:
+        if not ref.get('citation_year') and len(year) == 4 and raw_year and raw_year[0][:4] == year:
             year = raw_year[0]
         author_match = (len(names) >= len(cited_names)
                         and all(normalize(name) == normalize(other) for name, other in zip(names, cited_names)))
         org_match = bool(authors) and normalize(authors) == normalize(cited)
-        if (author_match or org_match) and year.casefold() == author_year[2].casefold():
+        if (author_match or org_match) and year.casefold() in years:
             found.append(ref)
     return found
 
@@ -322,25 +333,68 @@ class CitationIndex:
             band.contains((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
             for band in self._bibliography.get(page, []))
 
-    def _merge_page_breaks(self, events, ref):
-        author, year = normalize(ref.get("authors", "")), str(ref.get("year", ""))
-        merged = []
-        for event in sorted(events, key=lambda item: (item["page"], item["key"])):
-            previous = merged[-1] if merged else None
-            if previous and author and year and event["page"] == previous["page"] + 1:
-                prefix, suffix = normalize(previous.get("text", "")), normalize(event.get("text", ""))
-                bottom = self._pdf.frame(previous["page"] - 1)
-                top = self._pdf.frame(event["page"] - 1)
-                near_bottom = previous["rects"][-1][1] < bottom.origin[1] + (bottom.top - bottom.origin[1]) * .25
-                near_top = event["rects"][0][3] > top.top - (top.top - top.origin[1]) * .25
-                if (previous["dest"] == event["dest"] and near_bottom and near_top
-                        and author in prefix and year not in prefix and year in suffix and author not in suffix
-                        and not complete_citation(previous.get("text", ""))):
-                    previous["continuations"] = [{"page": event["page"], "rects": event["rects"]}]
-                    previous["text"] = previous.get("text", "") + " " + event.get("text", "")
-                    continue
-            merged.append(event)
-        return merged
+    def _running_margin(self, link, ref, *, footer):
+        page = link["page"] - 1
+        frame = self._pdf.frame(page)
+        rect = link["rects"][0]
+        height = frame.top - frame.origin[1]
+        at_edge = (rect.y1 < frame.origin[1] + .15 * height if footer else rect.y0 > frame.top - .15 * height)
+        if not at_edge:
+            return False
+        width = self._pdf.sizes[page][1 if frame.rotation % 180 else 0]
+        page_number = link["text"].strip(" –—-") == str(link["page"])
+        return (page_number or rect.width > .6 * width) and not citation_matches([ref], link["text"])
+
+    def _continued_marker(self, last, first, ref, skipped_margin):
+        prefix, suffix = last["text"].rstrip(), first["text"].lstrip()
+        if not prefix or not suffix or complete_citation(prefix) or _author_year_matches([ref], suffix):
+            return None
+        bottom, top = self._pdf.frame(last["page"] - 1), self._pdf.frame(first["page"] - 1)
+        if last["rects"][-1].y0 >= bottom.origin[1] + (bottom.top - bottom.origin[1]) * .25:
+            return None
+        near_top = first["rects"][0].y1 > top.top - (top.top - top.origin[1]) * .25
+        hyphen = re.search(r'([^\W\d_]+)[-‐‑\u00ad]$', prefix)
+        if not (near_top or skipped_margin or hyphen):
+            return None
+        if hyphen and (tail := re.match(r'[^\W\d_]+', suffix)):
+            # Keep a lexical hyphen when the bibliography prints the same compound name.
+            spelling = (hyphen[1] + '-' + tail[0]).casefold()
+            source = (ref.get("raw") or ref["authors"]).casefold().replace('‐', '-').replace('‑', '-')
+            joined = prefix[:-1] + ('-' if spelling in source else '') + suffix
+        elif prefix[-1].isdigit() and suffix[0].isdigit():
+            joined = prefix + suffix
+        else:
+            joined = prefix + " " + suffix
+        return joined if _author_year_matches([ref], joined) else None
+
+    def _merge_destination_links(self, group, ref):
+        pages = defaultdict(list)
+        for link in sorted(group, key=lambda link: (link["page"], link["key"], link["rects"][0][0])):
+            pages[link["page"]].append(link)
+
+        events = []
+        for page, links in pages.items():
+            following = pages.get(page + 1)
+            if not (links and following and ref.get("authors") and (ref.get("citation_year") or ref.get("year"))):
+                events.extend(merge_links(links))
+                continue
+
+            # Some PDFs extend a citation hyperlink across any running headers or footers.
+            # Discard those rectangles only if the remaining fragments form one complete citation.
+            end, start = len(links), 0
+            while end > 1 and self._running_margin(links[end - 1], ref, footer=True):
+                end -= 1
+            while start + 1 < len(following) and self._running_margin(following[start], ref, footer=False):
+                start += 1
+            left = merge_links(links[:end])
+            last, first = left[-1], merge_links(following[start:])[0]
+            if joined := self._continued_marker(last, first, ref, start > 0 or end < len(links)):
+                last.update(text=joined, continuations=[{"page": page + 1, "rects": first["rects"]}])
+                events.extend(left)
+                pages[page + 1] = following[start + len(first["rects"]):]
+            else:
+                events.extend(left if end == len(links) else merge_links(links))
+        return events
 
     def locate(self, ref):
         if ref.get("occurrence_geometry") == "pdf":
@@ -370,10 +424,9 @@ class CitationIndex:
             native = pdf_rect(self._pdf.frame(link["page"] - 1), rect)
             by_destination[link["dest"]].append({**link, "rects": [native], "text": text,
                                                  "key": nearest_item(items, rect)})
-        links = [event for group in by_destination.values()
-                 for event in merge_links(sorted(group, key=lambda link: (link["page"], link["key"], link["rects"][0][0])))]
+        links = [event for group in by_destination.values() for event in self._merge_destination_links(group, ref)]
         links = [map_citation_rects(event, lambda page, rect: self._pdf.frame(page - 1).rect(*rect))
-                 for event in self._merge_page_breaks(links, ref)]
+                 for event in links]
         markers = defaultdict(list)
         for occurrence in ref.get("occurrences", []):
             if 1 <= occurrence.get("page", 0) <= len(self._pdf.sizes):

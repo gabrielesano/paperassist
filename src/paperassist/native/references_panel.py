@@ -149,6 +149,7 @@ class Card(QWidget):
 
 class ReferencesPanel(QWidget):
     open_requested = Signal(int)  # id of a reference's PDF that is in the library
+    ocr_requested = Signal(int)
     references_loaded = Signal(int, object)
     reveal_requested = Signal()  # a citation needs the right column, possibly in Comments mode
 
@@ -161,6 +162,7 @@ class ReferencesPanel(QWidget):
         self.series, self.located = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
         self.revisions = {}
         self.stepping, self.pending_reload = weakref.WeakSet(), set()
+        self.pending_analysis = set()
         self.followed_citations = set()
         self.payload_status = "not_analyzed"
         self.pending_citation = None
@@ -172,6 +174,11 @@ class ReferencesPanel(QWidget):
                                     objectName="muted-note", wordWrap=True)
         self.analysis_note.hide()
         self.progress = QProgressBar(maximum=0, textVisible=False, maximumHeight=4)  # no progress figures: busy only
+        self.ocr_button = QPushButton("Find citations with OCR")
+        self.ocr_button.setToolTip("Recognize scanned pages offline and update citation counts")
+        self.ocr_button.setProperty("link", True)
+        self.ocr_button.clicked.connect(lambda: self.ocr_requested.emit(self.document_id))
+        self.ocr_button.hide()
         self.retry = QPushButton("Analyze again")
         self.retry.setProperty("link", True)
         self.acquire = QPushButton("Acquire references")
@@ -191,7 +198,7 @@ class ReferencesPanel(QWidget):
 
         self.actions_bar = QWidget()
         actions_flow = FlowLayout(self.actions_bar, margin=0, h_spacing=14, v_spacing=4)
-        for button in (self.acquire, self.open_blocked, self.check_folder, self.repair):
+        for button in (self.ocr_button, self.acquire, self.open_blocked, self.check_folder, self.repair):
             actions_flow.addWidget(button)
 
         self.choices = QWidget()
@@ -335,6 +342,7 @@ class ReferencesPanel(QWidget):
         self.filter.setText(self.filters.get(document_id, ""))
         self.filter.blockSignals(False)
         self.retry.hide()
+        self.ocr_button.hide()
         if not same:
             self.refs = []
             self.list.clear()
@@ -375,6 +383,7 @@ class ReferencesPanel(QWidget):
         return f"{label}{text[:SHOWN_CHARS]}\n{self._count(ref)}\n{reference_status(ref)}"
 
     def _fill(self):
+        self.ocr_button.setVisible(bool(self.loaded.get(self.document_id, {}).get("body_ocr_pending")))
         matches = reference_matcher(self.filter.text())
         self.list.clear()
         self.analysis_note.setVisible(self.payload_status == "partial")
@@ -665,7 +674,10 @@ class ReferencesPanel(QWidget):
                 self.stepping.discard(view)
 
     def analyze(self, document_id):
-        if document_id is None or self.workspace is None or document_id in self.analyzing:
+        if document_id is None or self.workspace is None:
+            return
+        if document_id in self.analyzing:
+            self.pending_analysis.add(document_id)
             return
         self._invalidate_citations(document_id)
         self.loaded.pop(document_id, None)
@@ -684,6 +696,11 @@ class ReferencesPanel(QWidget):
     def _job_done(self, document_id, job, operation):
         if watcher := self.analyzing.pop(document_id, None):
             watcher.deleteLater()
+        if document_id in self.pending_analysis:
+            self.pending_analysis.remove(document_id)
+            self.pending_reload.discard(document_id)
+            self.analyze(document_id)
+            return
         if document_id in self.pending_reload:
             self.pending_reload.remove(document_id)
             self._load(document_id)

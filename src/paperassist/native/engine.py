@@ -319,26 +319,42 @@ class Pdf:
     def links(self, number):
         """Resolve internal destinations including XYZ, FitH and FitR to displayed coordinates."""
         frame, page = self.frame(number), self._doc[number]
-        result, position, link = [], ctypes.c_int(0), raw.FPDF_LINK()
-        while raw.FPDFLink_Enumerate(page, position, link):
-            box = raw.FS_RECTF()
-            raw.FPDFLink_GetAnnotRect(link, box)
-            rect = frame.rect(box.left, box.bottom, box.right, box.top)
-            action = raw.FPDFLink_GetAction(link)
-            if action and raw.FPDFAction_GetType(action) == raw.PDFACTION_URI:
-                size = raw.FPDFAction_GetURIPath(self._doc, action, None, 0)
-                buffer = ctypes.create_string_buffer(size)
-                raw.FPDFAction_GetURIPath(self._doc, action, buffer, size)
-                item = Link(rect, buffer.value.decode("utf-8", errors="replace"), None, 0)
-            elif dest := raw.FPDFLink_GetDest(self._doc, link):
-                target, top = self._dest_target(dest)
-                if target is None:
+        result = []
+        try:
+            for index in range(raw.FPDFPage_GetAnnotCount(page)):
+                annot = raw.FPDFPage_GetAnnot(page, index)
+                if not annot:
                     continue
-                item = Link(rect, None, target, top, self._destination_name(dest))
-            else:
-                continue
-            result.append(item)
-        page.close()
+                try:
+                    if raw.FPDFAnnot_GetSubtype(annot) != raw.FPDF_ANNOT_LINK:
+                        continue
+                    link = raw.FPDFAnnot_GetLink(annot)
+                    if not link:
+                        continue
+                    box = raw.FS_RECTF()
+                    raw.FPDFLink_GetAnnotRect(link, box)
+                    rect = frame.rect(box.left, box.bottom, box.right, box.top)
+                    action = raw.FPDFLink_GetAction(link)
+                    if action and raw.FPDFAction_GetType(action) == raw.PDFACTION_URI:
+                        size = raw.FPDFAction_GetURIPath(self._doc, action, None, 0)
+                        buffer = ctypes.create_string_buffer(size)
+                        raw.FPDFAction_GetURIPath(self._doc, action, buffer, size)
+                        item = Link(rect, buffer.value.decode("utf-8", errors="replace"), None, 0)
+                    elif dest := raw.FPDFLink_GetDest(self._doc, link):
+                        target, top = self._dest_target(dest)
+                        if target is None:
+                            continue
+                        # PDFium deduplicates identical destination arrays to one FPDF_DEST pointer,
+                        # so prefer the annotation's own /Dest name when present.
+                        name = _annot_string(annot, b"Dest") or self._destination_name(dest)
+                        item = Link(rect, None, target, top, name)
+                    else:
+                        continue
+                    result.append(item)
+                finally:
+                    raw.FPDFPage_CloseAnnot(annot)
+        finally:
+            page.close()
         return result
 
     @pdf_locked

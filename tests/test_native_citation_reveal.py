@@ -3,7 +3,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from support import PySide6, QtTestCase, needs_qt, pdf_available, pump as support_pump
 
@@ -19,6 +19,42 @@ if pdf_available and PySide6:
     from paperassist.native.window import MainWindow
     from paperassist.workspace import Workspace
     from test_library_window import cited_pdf
+
+
+@needs_qt
+class ReferencesOcrTests(QtTestCase):
+    use_client = False
+
+    def test_ocr_action_targets_only_the_selected_scan(self):
+        panel = ReferencesPanel(Mock())
+        self.addCleanup(panel.close)
+        panel.document_id = 7
+        panel.loaded[7] = {"body_ocr_pending": True}
+        panel._fill()
+        requested = []
+        panel.ocr_requested.connect(requested.append)
+        self.assertFalse(panel.ocr_button.isHidden())
+        panel.ocr_button.click()
+        self.assertEqual(requested, [7])
+        panel.document_id = 8
+        panel._fill()
+        self.assertTrue(panel.ocr_button.isHidden())
+
+    def test_analysis_requested_during_load_runs_after_switching_papers(self):
+        panel = ReferencesPanel(Mock())
+        self.addCleanup(panel.close)
+        panel.document_id = 8
+        panel.analyzing[7] = Mock()
+        panel.pending_reload.add(7)
+        panel._run_job = Mock()
+        panel.analyze(7)
+        panel._run_job.assert_not_called()
+        panel._job_done(7, {"status": "completed"}, "load")
+        document, start, operation = panel._run_job.call_args.args
+        self.assertEqual((document, operation, panel.document_id), (7, "analyze", 8))
+        start()
+        panel.workspace.analyze_references.assert_called_once_with(7)
+        self.assertNotIn(7, panel.pending_reload)
 
 
 @needs_qt

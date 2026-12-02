@@ -1044,6 +1044,22 @@ class OutlierTests(unittest.TestCase):
 
 
 class ShortenedEntryCarryOverTests(unittest.TestCase):
+    def test_restored_backreferenced_article_keeps_its_id_and_retrieval_after_year_correction(self):
+        with TemporaryDirectory() as directory, Catalog(directory) as library:
+            opening = 'Alpha, A., Brown, B., Cole, C., Fields, E., Gray, K., and '
+            old = {'id': '7', 'raw': opening + '2000 km/s', 'label': 'Alpha 2000',
+                   'destinations': ['cite.alpha2011', 'section*.5'], 'retrieval': {'status': 'not_found'}}
+            _save(library, 1, {'references': [old], 'status': 'partial'})
+            restored = {'raw': opening + 'North, T., 2011, Magnetic fields. (Cited on page 1.)',
+                        'label': 'Alpha 2011', 'year': '2011', 'authors': 'Alpha', 'doi': '',
+                        'destinations': ['cite.alpha2011'], 'citation_count': 1}
+            other = {**restored, 'raw': opening + 'East, T., 2011, A review. (Cited on page 1.)',
+                     'destinations': ['cite.alpha2011review']}
+            result = _store_analysis(library, 1, [other, restored], resolve=False)['references']
+            self.assertNotEqual(result[0]['id'], '7')
+            self.assertNotIn('retrieval', result[0])
+            self.assertEqual((result[1]['id'], result[1]['retrieval']), ('7', old['retrieval']))
+
     def test_manual_link_stays_with_the_previous_entry_when_two_prefixes_match(self):
         with TemporaryDirectory() as directory, Catalog(directory) as library:
             raw = 'Smith, J. 2001, Journal 5, 100'
@@ -1429,6 +1445,18 @@ class PdfiumTwoColumnAndNumericTests(unittest.TestCase):
         finally:
             pdf.close()
 
+    def test_pdfium_places_grave_on_the_overlapping_vowel_inside_a_surname(self):
+        from paperassist.native.engine import Pdf
+        ops = ['BT /F1 12 Tf 40 700 Td (References) Tj ET',
+               'BT /F1 10 Tf 40 680 Td (Mere, D. 2003, ApJ, 411, 605) Tj ET',
+               r'BT /F1 10 Tf 48.5 680 Td (\301) Tj ET']
+        pdf = Pdf(self._build_pdf([ops]))
+        try:
+            pages, _ = _extract_pages(pdf)
+            self.assertEqual([r['label'] for r in extract(pages)], ['Mère 2003'])
+        finally:
+            pdf.close()
+
     def test_pdfium_recovers_a_heading_beside_an_acknowledgments_sidebar(self):
         from types import SimpleNamespace
 
@@ -1674,11 +1702,13 @@ class OcrAndUnheadedBibliographyTests(unittest.TestCase):
                 passive = analyze(library, doc['id'], allow_ocr=False, resolve=False)
                 self.assertEqual(passive['references'], [])
                 self.assertTrue(passive.get('ocr_pending'))
+                self.assertTrue(passive.get('body_ocr_pending'))
                 run_ocr.assert_not_called()
 
                 loaded = get(library, doc['id'], resolve=False)
                 self.assertEqual(run_ocr.call_count, 1)
                 self.assertFalse(loaded.get('ocr_pending'))
+                self.assertFalse(loaded.get('body_ocr_pending'))
                 self.assertEqual([r['label'] for r in loaded['references']], ['Alpha 2020'])
                 self.assertEqual(loaded['references'][0]['citation_count'], 1)
                 self.assertTrue((cache_dir / 'pages').exists())

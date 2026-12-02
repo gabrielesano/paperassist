@@ -29,6 +29,9 @@ throttling, and consolidates the native UI and packaging stack. See
 
 ## Completed transitions and automated acceptance
 
+- Prepared `0.4.4` with expanded bibliography parsing, recovery of linked DOIs,
+  better citation navigation across page breaks, and OCR from the References
+  panel. See the [release notes](releases/0.4.4.md).
 - Prepared `0.4.3` with expanded grouped numeric citation range detection and
   link-assisted recovery (`EXTRACTION_VERSION = 14`), smooth mouse-wheel
   gliding in the PDF reader, and visible window/dialog outlines and resize

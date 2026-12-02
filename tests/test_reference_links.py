@@ -117,21 +117,25 @@ def make_link_paper(path, rotation=0, crop=False):
     writer.write(path)
 
 
-def make_cross_page_paper(path, rotation=0, linked=True, complete=False):
+def make_cross_page_paper(path, rotation=0, linked=True, complete=False, *, fragments=None, margins=(), suffix_y=640):
     writer = PdfWriter()
     font = writer._add_object(DictionaryObject({NameObject('/Type'): NameObject('/Font'),
         NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Courier')}))
     prefix = 'Smith et al. (2000)' if complete else 'Smith et al.'
     suffix = 'Smith et al. (2000)' if complete else '(2000)'
+    if fragments:
+        prefix, suffix = fragments
     rows = [[('Earlier Smith et al. are discussed.', 40, 600), (prefix, 40, 50)],
-            [(suffix, 40, 640)],
+            [(suffix, 40, suffix_y)],
             [('References', 40, 640), ('Smith, A., Jones, B., & Brown, C. 2000, Journal, 1, 22', 40, 600)]]
+    for page, text, y, _ in margins:
+        rows[page].append((text, 40, y))
     for lines in rows:
         page = writer.add_blank_page(600, 700)
         page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): font})})
         stream = DecodedStreamObject()
         content = []
-        for text, x, y in lines:
+        for text, x, y in sorted(lines, key=lambda row: -row[2]):
             text = text.replace('(', r'\(').replace(')', r'\)')
             content.append(f'BT /F1 11 Tf {x} {y} Td ({text}) Tj ET')
         stream.set_data('\n'.join(content).encode())
@@ -140,14 +144,80 @@ def make_cross_page_paper(path, rotation=0, linked=True, complete=False):
     writer.add_named_destination_array(TextStringObject('cite.smith'), ArrayObject([
         writer.pages[2].indirect_reference, NameObject('/XYZ'), FloatObject(40), FloatObject(613), FloatObject(0)]))
     if linked:
-        for number, text, y in ((0, prefix, 50), (1, suffix, 640)):
+        boxes = [(0, 50, 40 + len(prefix) * 6.6), (1, suffix_y, 40 + len(suffix) * 6.6)]
+        boxes.extend((page, y, right) for page, _, y, right in margins)
+        for number, y, right in boxes:
             writer.add_annotation(number, DictionaryObject({NameObject('/Subtype'): NameObject('/Link'),
-                NameObject('/Rect'): ArrayObject(FloatObject(v) for v in (40, y - 2, 40 + len(text) * 6.6, y + 11)),
+                NameObject('/Rect'): ArrayObject(FloatObject(v) for v in (40, y - 2, right, y + 11)),
                 NameObject('/Dest'): TextStringObject('cite.smith')}))
     writer.write(path)
 
 
 class EventTests(unittest.TestCase):
+    def test_surname_split_across_pages_excludes_linked_running_margins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.pdf'
+            make_cross_page_paper(path, fragments=('(Smi-', 'th et al., 2000)'), suffix_y=350,
+                                  margins=[(0, 'Example Journal 2020', 20, 550), (1, 'Running title', 680, 550)])
+            index = CitationIndex(path.read_bytes())
+            try:
+                events = index.locate({'authors': 'Smith', 'year': '2000', 'destinations': ['cite.smith']})
+                self.assertEqual([event['text'] for event in events], ['(Smith et al., 2000)'])
+                self.assertEqual([(p, len(boxes)) for p, boxes in citation_parts(events[0])], [(1, 1), (2, 1)])
+            finally:
+                index.close()
+
+    def test_partial_author_year_markers_use_the_same_grammar_across_a_page_break(self):
+        footer = (0, 'Journal of Physics', 20, 550)
+        header = (1, '- 2 -', 675, 84)
+        masthead = (1, 'Review article', 653, 550)
+        ref = {'destinations': ['cite.smith'], 'authors': 'Smith', 'year': '2000',
+               'raw': 'Smith, A., & Jones, B. 2000, Journal, 1, 22'}
+        cases = [
+            (('Smith &', 'Jones (2000)'), [header], 'Smith & Jones (2000)'),
+            (('(Smith and Jo-', 'nes, 2000)'), [footer], '(Smith and Jones, 2000)'),
+            (('Smith et', 'al., 2000'), [footer, header, masthead], 'Smith et al., 2000'),
+            (('(Smith et al., 20', '00)'), [], '(Smith et al., 2000)'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.pdf'
+            for fragments, margins, expected in cases:
+                with self.subTest(fragments=fragments):
+                    make_cross_page_paper(path, fragments=fragments, margins=margins, suffix_y=350 if margins else 640)
+                    index = CitationIndex(path.read_bytes())
+                    try:
+                        events = index.locate(ref)
+                        self.assertEqual([e['text'] for e in events], [expected])
+                        self.assertEqual([(p, len(boxes)) for p, boxes in citation_parts(events[0])], [(1, 1), (2, 1)])
+                    finally:
+                        index.close()
+
+    def test_unmatched_fragments_keep_their_original_link_rectangles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.pdf'
+            for tail in ('Jones 2001', 'unrelated text from 2000', 'Smith (2000)'):
+                with self.subTest(tail=tail):
+                    make_cross_page_paper(path, fragments=('Smith &', tail), margins=[(1, '- 2 -', 675, 84)])
+                    index = CitationIndex(path.read_bytes())
+                    try:
+                        events = index.locate({'destinations': ['cite.smith'], 'authors': 'Smith', 'year': '2000'})
+                        self.assertFalse(any(e.get('continuations') for e in events))
+                        self.assertEqual(sum(len(e['rects']) for e in events), 3)
+                    finally:
+                        index.close()
+
+    def test_compound_surname_keeps_its_printed_hyphen_and_uses_the_citation_year(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.pdf'
+            make_cross_page_paper(path, fragments=('(Smith-', 'Jones, 2000b)'))
+            ref = {'destinations': ['cite.smith'], 'authors': 'Smith-Jones', 'year': '1999',
+                   'citation_year': '2000b', 'raw': 'Smith-Jones, A., 1999. Example.'}
+            index = CitationIndex(path.read_bytes())
+            try:
+                self.assertEqual([e['text'] for e in index.locate(ref)], ['(Smith-Jones, 2000b)'])
+            finally:
+                index.close()
+
     def test_analysis_finds_the_heading_once_for_text_and_links(self):
         with tempfile.TemporaryDirectory() as directory, Library(Path(directory) / 'library') as library:
             path = Path(directory) / 'source.pdf'
