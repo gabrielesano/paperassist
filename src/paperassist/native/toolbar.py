@@ -8,10 +8,10 @@ from .positions import current_page
 from .theme import theme_generation
 
 
-def go_to_page(view, page):
+def go_to_page(view, page, *, remember=False):
     """Zero-based page; numbers outside the document land on the first or last page."""
     if view:
-        view.goto(max(0, min(page, len(view.doc) - 1)))
+        view.goto(max(0, min(page, len(view.doc) - 1)), remember=remember)
 
 
 def step_page(view, step):
@@ -87,7 +87,7 @@ class PageField(QWidget):
 
     def commit(self):
         if self.view and self.edit.text():
-            go_to_page(self.view, int(self.edit.text()) - 1)
+            go_to_page(self.view, int(self.edit.text()) - 1, remember=True)
         self.leave()
 
     def leave(self):

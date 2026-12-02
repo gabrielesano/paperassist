@@ -32,5 +32,8 @@ paperassist-desktop = "paperassist.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"paperassist.native" = ["assets/*.png"]
+
 [tool.setuptools.dynamic]
 version = {attr = "paperassist.__version__"}

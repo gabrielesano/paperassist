@@ -107,6 +107,7 @@ a = Analysis(
           + metadata_datas
           + [(str(root / "LICENSE"), ".")]
           + [(str(notices_path), ".")]
+          + [(str(root / "src" / "paperassist" / "native" / "assets" / "paperassist.png"), "paperassist/native/assets")]
           + ocr_data,
 )
 a.binaries = [entry for entry in a.binaries if not unwanted(entry)]

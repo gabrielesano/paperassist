@@ -103,8 +103,8 @@ class AnnotationBar(QToolBar):
 
         # Mode switchers live together in the Main toolbar right next to Highlight.
         self.select = QAction('Select', window, checkable=True)
-        self.select.setShortcut('V')
-        self.select.setToolTip('Select text or annotations (V)')
+        self.select.setShortcut('S')
+        self.select.setToolTip('Select text or annotations (S)')
         self.select.triggered.connect(lambda: self.tool('select'))
 
         self.pan = QAction('Pan', window, checkable=True)
@@ -155,6 +155,30 @@ class AnnotationBar(QToolBar):
         window.tabs.currentChanged.connect(self.refresh)
         window.pane_added.connect(self._bind_pane)
         self.refresh()
+
+    def _stable_height(self):
+        # Hiding contextual controls such as the width spinbox must not shrink the bar or shift the reader viewport.
+        layout = self.layout()
+        margins = layout.contentsMargins() if layout is not None else self.contentsMargins()
+        tallest = 0
+        for action in self.actions():
+            widget = self.widgetForAction(action)
+            if widget is not None:
+                widget.ensurePolished()
+                tallest = max(tallest, widget.sizeHint().height())
+        return tallest + margins.top() + margins.bottom()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.orientation() == Qt.Horizontal:
+            return QSize(hint.width(), max(hint.height(), self._stable_height()))
+        return hint
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.orientation() == Qt.Horizontal:
+            return QSize(hint.width(), max(hint.height(), self._stable_height()))
+        return hint
 
     def _bind_pane(self, pane):
         pane.view.edited.connect(self.refresh)

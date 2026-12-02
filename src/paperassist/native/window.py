@@ -26,7 +26,7 @@ from .shortcuts import Shortcuts
 from .sidebar import DetailsPanel, SideColumn
 from .source import FileSource, LibrarySource
 from .tab import DocTab
-from .theme import INK, MUTED, icon, serif_heading_font, set_props, style_resize_grip
+from .theme import INK, MUTED, icon, install_window_outline, serif_heading_font, set_props, style_resize_grip
 from .toolbar import PageField, install_overflow, reserve_zoom_width, step_page
 
 MARKERS = {SaveState.UNSAVED: " ●", SaveState.SAVING: " …", SaveState.FAILED: " !"}
@@ -129,6 +129,7 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
         self.setMinimumSize(800, 600)
         self.setContentsMargins(1, 1, 1, 1)  # Keep the window border clear of the toolbars and status bar.
+        install_window_outline(self)
         self.tabs = QTabWidget(tabsClosable=False, movable=True, documentMode=True)
         self.tabs.currentChanged.connect(lambda _: self.refresh())
         bar = self.tabs.tabBar()
@@ -233,7 +234,7 @@ class MainWindow(QMainWindow):
     # ---- side columns ----------------------------------------------------------------------
     def _build_columns(self, saved):
         self.outline = OutlinePanel()
-        self.outline.navigate.connect(lambda page, y: self.tab() and self.tab().main.view.goto(page, y))
+        self.outline.navigate.connect(lambda page, y: self.tab() and self.tab().main.view.goto(page, y, remember=True))
         self.details = ReferencesPanel(self.workspace)
         self.details.ocr_requested.connect(self.start_ocr)
         self.details.open_requested.connect(self.open_library_document_in_quick_view)

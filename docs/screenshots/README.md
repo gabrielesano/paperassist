@@ -5,17 +5,17 @@ on Linux with X11/Xvfb, the normal PDFium render worker, synthetic scientific PD
 a disposable library, and isolated user configuration. No private papers or credentials
 were used, and no online acquisition was started.
 
-All seven screenshots were captured from `0.4.4` (`docs/screenshots/*.png`) using the five synthetic PDFs in `tmp/readme-demo/pdfs/`, with no network requests started and all source PDFs verified unchanged by SHA-256 after capture.
+All seven screenshots were captured from `0.5.0` (`docs/screenshots/*.png`) using the five synthetic PDFs in `tmp/readme-demo/pdfs/`, with no network requests started and all source PDFs verified unchanged by SHA-256 after capture.
 
 | Image | Version | Application state |
 | --- | --- | --- |
-| `workspace-split-view.png` | `0.4.4` | Main paper and local reference in stacked Quick view, with outline, Pan toolbar button, reference sort selector (`Most cited`), `Check folder`, and expanded card (`Copy BibTeX`, `Open PDF`, `Change PDF`) visible. |
-| `workspace-side-by-side.png` | `0.4.4` | The same papers in horizontal Quick view with side columns hidden. |
-| `reference-pdfs.png` | `0.4.4` | Acquire references dialog with available local copies, `Check folder`, and three missing references selected. |
-| `annotations-and-comments.png` | `0.4.4` | Saved text highlights, a margin ink bracket, contextual annotation bar, and two saved phrase-linked comments with `Copy notes` in the Comments panel. |
-| `library-catalog.png` | `0.4.4` | Five synthetic library entries with `Copy BibTeX`, `Edit details…`, `Remove…`, `Refresh metadata`, and all five columns (`Title`, `Tab name`, `Authors`, `Year`, `Metadata`), with the draft selected for review. |
-| `library-refresh-menu.png` | `0.4.4` | The Library window with the `Refresh metadata` dropdown menu open, showing OCR recovery, review-only refresh, and online lookup options. |
-| `sources-dialog.png` | `0.4.4` | The `Sources` dialog showing contact email, library proxy, and toggleable open-access and bibliographic providers with default unconfigured placeholders. |
+| `workspace-split-view.png` | `0.5.0` | Main paper and local reference in stacked Quick view, with outline, Pan toolbar button, reference sort selector (`Most cited`), `Check folder`, and expanded card (`Copy BibTeX`, `Open PDF`, `Change PDF`) visible. |
+| `workspace-side-by-side.png` | `0.5.0` | The same papers in horizontal Quick view with side columns hidden. |
+| `reference-pdfs.png` | `0.5.0` | Acquire references dialog with available local copies, `Check folder`, and three missing references selected. |
+| `annotations-and-comments.png` | `0.5.0` | Saved text highlights, a margin ink bracket, contextual annotation bar, and two saved phrase-linked comments with `Copy notes` in the Comments panel. |
+| `library-catalog.png` | `0.5.0` | Five synthetic library entries with `Copy BibTeX`, `Edit details…`, `Remove…`, `Refresh metadata`, and all five columns (`Title`, `Tab name`, `Authors`, `Year`, `Metadata`), with the draft selected for review. |
+| `library-refresh-menu.png` | `0.5.0` | The Library window with the `Refresh metadata` dropdown menu open, showing OCR recovery, review-only refresh, and online lookup options. |
+| `sources-dialog.png` | `0.5.0` | The `Sources` dialog showing contact email, library proxy, and toggleable open-access and bibliographic providers with default unconfigured placeholders. |
 
 The PNGs are direct captures of the application's widgets; UI controls and PDF
 content have not been composited or retouched. Both source PDFs and managed

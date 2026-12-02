@@ -78,7 +78,8 @@ class PdfView(QAbstractScrollArea):
         self.search_pending = False
         self._query, self._direction = "", 1
         self.reading_mark = None
-        self.history = []
+        self.history = []  # page anchors (page, fraction) for Back
+        self._remember_hit = False
         self.internal_link_handler = None  # return True when a citation consumes an internal link
         self._outlines = []
         self._outline_pen = QPen(QColor("#b24732"), 2, Qt.DashLine)
@@ -203,9 +204,18 @@ class PdfView(QAbstractScrollArea):
             return
         self._set_zoom((self.viewport().width() - 2 * MARGIN) / widest, fit=True)
 
-    def goto(self, page, y=0.0):
-        """Scroll so that the point y (PDF points) of a page sits just below the top edge."""
-        self.verticalScrollBar().setValue(int(self.pages.top_of(page, 0) + y * self.zoom - (40 if y else MARGIN)))
+    def goto(self, page, y=0.0, *, remember=False):
+        """Scroll so that the point y (PDF points) of a page sits just below the top edge.
+
+        Only jumps the user may want to undo ask to remember; plain navigation must not fill Back.
+        """
+        bar = self.verticalScrollBar()
+        before, here = bar.value(), self.pages.anchor(bar.value())
+        bar.setValue(int(self.pages.top_of(page, 0) + y * self.zoom - (40 if y else MARGIN)))
+        # Anchors, not pixels: the user may zoom or resize before coming back. A jump that
+        # does not move (the same outline entry clicked twice) leaves nothing to return to.
+        if remember and bar.value() != before and (not self.history or self.history[-1] != here):
+            self.history.append(here)
 
     def follow(self, link):
         if link.uri:
@@ -214,8 +224,7 @@ class PdfView(QAbstractScrollArea):
         else:
             if self.internal_link_handler and self.internal_link_handler(link):
                 return
-            self.history.append(self._scroll_top())
-            self.goto(link.page, link.y)
+            self.goto(link.page, link.y, remember=True)
 
     def outline_rects(self, rectangles, milliseconds=1800, color=None):
         """Briefly mark (zero-based page, display-space Rect) pairs without editing PDF bytes."""
@@ -255,7 +264,7 @@ class PdfView(QAbstractScrollArea):
 
     def go_back(self):
         if self.history:
-            self.verticalScrollBar().setValue(self.history.pop())
+            self.restore_position(*self.history.pop())
 
     # ---- rendering ------------------------------------------------------------------
     def _after_move(self):
@@ -586,6 +595,9 @@ class PdfView(QAbstractScrollArea):
         self.activated.emit()
         if self._pan or self._transform or self._stroke:
             return
+        if event.button() == Qt.BackButton:  # the mouse side button mirrors the Back action (Alt+Left)
+            self.go_back()
+            return
         if event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and (self._space_pan or self.panning)):
             link = None
             if event.button() == Qt.LeftButton and self.panning and not self._space_pan and len(self.doc):
@@ -688,6 +700,8 @@ class PdfView(QAbstractScrollArea):
         self._extend_selection(event.position())
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.BackButton:  # must not end a press that another button started
+            return
         if self._pan:
             if event.button() != self._pan["button"] and event.buttons() & self._pan["button"]:
                 return
@@ -1056,17 +1070,20 @@ class PdfView(QAbstractScrollArea):
         return saved
 
     # ---- search -----------------------------------------------------------------------
-    def _show_hit(self):
+    def _show_hit(self, remember=False):
         page, rect = self.hits[self.hit]
         band = self._band(page, rect)
         if band.top() < 0 or band.bottom() > self.viewport().height():
-            self.goto(page, max(0, rect.y0 - 120 / self.zoom))
+            self.goto(page, max(0, rect.y0 - 120 / self.zoom), remember=remember)
         self.viewport().update()
 
     def find(self, text, direction=1):
         if self.search_pending:
             self.client.cancel_search(self.doc_id)
         self.hits, self.hit = [], -1
+        # Only a new query remembers where the user was reading; re-running the same one
+        # after a reload or OCR must not, and neither may stepping between hits.
+        self._remember_hit = bool(text) and text != self._query
         self._query, self._direction = text, direction
         self.search_pending = bool(text)
         self.viewport().update()
@@ -1082,7 +1099,8 @@ class PdfView(QAbstractScrollArea):
             self.hits[index:index] = hits
             if self.hit < 0:
                 self.hit = index if self._direction > 0 else index + len(hits) - 1
-                self._show_hit()
+                self._show_hit(remember=self._remember_hit)
+                self._remember_hit = False
             elif index <= self.hit:
                 self.hit += len(hits)
             self.viewport().update()

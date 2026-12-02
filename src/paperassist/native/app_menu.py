@@ -1,5 +1,5 @@
 """Brand button and application menu at the start of the Main toolbar."""
-from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMenu, QToolButton
 
@@ -35,8 +35,7 @@ class BrandButton(QToolButton):
     def __init__(self, host):
         super().__init__(host, objectName="brand-button", text="PaperAssist", focusPolicy=Qt.TabFocus)
         self.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.setIcon(brand_icon(20))
-        self.setIconSize(QSize(20, 20))
+        self._sync_icon()
         self._menu = AppMenu(self, host)
         self.clicked.connect(self.open_menu)
 
@@ -63,6 +62,16 @@ class BrandButton(QToolButton):
         self.about_action.setMenuRole(QAction.AboutRole)
         self.about_action.triggered.connect(lambda _=False: host.show_about())
         self._menu.addAction(self.about_action)
+
+    def _sync_icon(self):
+        side = max(24, round(self.fontMetrics().height() * 1.35))
+        self.setIcon(brand_icon(side))
+        self.setIconSize(QSize(side, side))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_icon()
 
     def menu(self):
         return self._menu

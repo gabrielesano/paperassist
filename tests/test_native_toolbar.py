@@ -1,15 +1,18 @@
 """Overflow actions remain reachable and owned by their toolbar across openings."""
+from pathlib import Path
 import unittest
 
-from support import needs_qt, qt_app
+from support import QtTestCase, needs_qt, qt_app
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QLineEdit, QMainWindow, QMenu, QStyle, QToolBar, QToolButton
 from shiboken6 import isValid
 
 from paperassist.native.annotation_bar import COLORS, ColorSwatches
+from paperassist.native.source import FileSource
 from paperassist.native.theme import APP_STYLE, build_stylesheet
 from paperassist.native.toolbar import install_overflow
+from paperassist.native.window import MainWindow
 
 
 @needs_qt
@@ -155,3 +158,74 @@ class ToolbarTests(unittest.TestCase):
             self.assertIn(action, overflow.menu.actions())
             self.assertIs(action.menu(), submenu)
             overflow.menu.hide()
+
+
+@needs_qt
+class AnnotationBarHeightTests(QtTestCase):
+    def test_instrument_row_height_is_stable_across_tools_and_zooms(self):
+        window = MainWindow(self.client)
+        window.resize(1280, 800)
+        window.show()
+        self.addCleanup(lambda: self.cleanup_window(window))
+        fixture = Path(__file__).resolve().parent / 'fixtures' / 'pdfjs-annotations.pdf'
+        tab = window.open_source(FileSource(fixture))
+        view = tab.main.view
+        view.set_highlights_visible(False)
+        self.app.processEvents()
+
+        ann_bar = window.annotation_bar
+        main_bar = window.main_bar
+        undo_btn = ann_bar.widgetForAction(ann_bar.undo)
+        anns = view.doc.annotations(0)
+        highlight_ann = next((a for a in anns if a['subtype'] == 'highlight'), None)
+        ink_ann = next((a for a in anns if a['subtype'] == 'ink'), None)
+        baseline_100 = None
+
+        for ui_zoom in (1.0, 0.8, 1.25, 1.5, 1.0):
+            with self.subTest(ui_zoom=ui_zoom):
+                window.preferences_dialog.apply_zoom(ui_zoom)
+                self.app.processEvents()
+
+                def measure(trigger_fn):
+                    trigger_fn()
+                    self.app.processEvents()
+                    return (
+                        main_bar.height(),
+                        ann_bar.height(),
+                        ann_bar.colors.geometry().center().y(),
+                        undo_btn.geometry().center().y(),
+                    )
+
+                states = [
+                    ('highlight', lambda: window.highlight_action.trigger()),
+                    ('select', lambda: ann_bar.select.trigger()),
+                    ('draw', lambda: ann_bar.draw.trigger()),
+                    ('pan', lambda: ann_bar.pan.trigger()),
+                ]
+                if highlight_ann is not None:
+                    def select_highlight():
+                        ann_bar.select.trigger()
+                        view.selected_annotation = (0, highlight_ann['index'])
+                        ann_bar.refresh()
+                    states.append(('selected_highlight', select_highlight))
+                if ink_ann is not None:
+                    def select_ink():
+                        ann_bar.select.trigger()
+                        view.selected_annotation = (0, ink_ann['index'])
+                        ann_bar.refresh()
+                    states.append(('selected_ink', select_ink))
+
+                measured = {}
+                for name, fn in states:
+                    view.selected_annotation = None
+                    measured[name] = measure(fn)
+                view.selected_annotation = None
+
+                self.assertEqual(len({v[0] for v in measured.values()}), 1, measured)
+                self.assertEqual(len({v[1] for v in measured.values()}), 1, measured)
+                self.assertEqual(measured['highlight'][2:], measured['select'][2:], measured)
+                if ui_zoom == 1.0:
+                    if baseline_100 is None:
+                        baseline_100 = measured['highlight'][:2]
+                    else:
+                        self.assertEqual(measured['highlight'][:2], baseline_100)

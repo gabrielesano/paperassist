@@ -4,7 +4,7 @@ from PySide6.QtGui import QPainter, QPalette
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QLayout, QLineEdit,
                                QSizePolicy, QTreeWidget, QVBoxLayout)
 
-from .theme import serif_heading_font, style_resize_grip
+from .theme import install_window_outline, serif_heading_font, style_resize_grip
 
 
 class ElidedLabel(QLabel):
@@ -61,6 +61,7 @@ def setup_dialog(dialog, title, *, heading=None, subtitle=None, spacing=10, marg
         style_resize_grip(dialog)
     else:
         layout.setSizeConstraint(QLayout.SetFixedSize)
+    install_window_outline(dialog)
     heading_label = QLabel(heading or title)
     heading_label.setProperty("headingScale", "dialog")
     heading_label.setFont(serif_heading_font(dialog.font()))

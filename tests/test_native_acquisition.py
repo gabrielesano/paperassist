@@ -115,7 +115,7 @@ class AcquisitionWidgetTests(QtTestCase):
         dialog = self.controller.dialogs[11]
         grip = dialog.findChild(QSizeGrip)
         self.assertIsNotNone(grip)
-        for extra in (0, 40):
+        for extra in (0, 1, 40, 41):
             dialog.resize(680 + extra, 560 + extra)
             self.app.processEvents()
             self.assertTrue(grip.isVisible())

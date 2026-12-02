@@ -1,16 +1,17 @@
 """The references column: the main paper's bibliography, filterable, with local availability."""
+import re
 import weakref
 from html import escape
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPen
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QProgressBar, QPushButton, QStyle, QStyledItemDelegate,
                                QStyleOptionButton, QStyleOptionViewItem, QVBoxLayout, QWidget, QSizePolicy)
 
 from paperassist import references
 from paperassist.bibtex import format_reference_bibtex
-from paperassist.citation import fold
+from paperassist.citation import first_surname, fold
 from paperassist.citations import bibliography_destination, citation_matches, next_citation_index
 
 from .acquisition import blocked_urls, reference_status, status_tone
@@ -55,6 +56,17 @@ def reference_matcher(query):
         text = fold(" ".join(str(ref.get(key)) for key in ("label", "authors", "year", "doi", "title", "raw") if ref.get(key)))
         return all(word in text for word in words)
     return matches
+
+
+def reference_sort_key(ref, mode):
+    """Sort key for reference cards by citation count or author alphabetical order."""
+    if mode == "alphabetical":
+        author = ref.get("authors") or ""
+        if not author:
+            stripped = re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s*", "", ref.get("raw") or ref.get("title") or "")
+            author = first_surname(stripped) or stripped
+        return (fold(author), str(ref.get("year") or ""), fold(ref.get("raw") or ref.get("title") or ""))
+    return -(ref["citation_count"] if ref.get("citation_count") is not None else -1)
 
 
 class CardDelegate(QStyledItemDelegate):
@@ -170,6 +182,11 @@ class ReferencesPanel(QWidget):
         self.filter = QLineEdit(placeholderText="Filter references…", clearButtonEnabled=True)
         self.filter.setAccessibleName("Filter references")
         self.status = QLabel(objectName="muted-note", wordWrap=True)
+        self.sort_order = QComboBox(objectName="references-sort", accessibleName="Sort references")
+        self.sort_order.setToolTip("Order of references in the list")
+        self.sort_order.addItem("Most cited", "citations")
+        self.sort_order.addItem("Alphabetical", "alphabetical")
+        self.sort_order.addItem("Paper order", "order")
         self.analysis_note = QLabel("Detected citations only; bibliography and counts may be incomplete.",
                                     objectName="muted-note", wordWrap=True)
         self.analysis_note.hide()
@@ -222,6 +239,7 @@ class ReferencesPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.status, 1)
         row.addWidget(self.retry)
+        row.addWidget(self.sort_order)
         column.addWidget(self.filter)
         column.addLayout(row)
         column.addWidget(self.analysis_note)
@@ -231,6 +249,7 @@ class ReferencesPanel(QWidget):
         column.addWidget(self.list, 1)
 
         self.filter.textChanged.connect(self._filtered)
+        self.sort_order.currentIndexChanged.connect(lambda _index: self._fill())
         self.retry.clicked.connect(lambda: self.analyze(self.document_id))
         self.list.itemClicked.connect(self._expand)
         self.list.itemActivated.connect(lambda item: self._expand(item, focus=True))  # Enter, from the keyboard
@@ -388,7 +407,9 @@ class ReferencesPanel(QWidget):
         self.list.clear()
         self.analysis_note.setVisible(self.payload_status == "partial")
         shown = [ref for ref in self.refs if matches(ref)]
-        shown.sort(key=lambda ref: -(ref["citation_count"] if ref.get("citation_count") is not None else -1))
+        mode = self.sort_order.currentData() or "citations"
+        if mode != "order":
+            shown.sort(key=lambda ref: reference_sort_key(ref, mode))
         for ref in shown:
             item = QListWidgetItem(self._text(ref))
             item.setToolTip(ref.get("raw") or ref.get("title") or "")

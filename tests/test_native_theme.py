@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QToolButton, QVBoxLa
 
 from support import qt_app
 from paperassist.native.theme import (APP_STYLE, DIALOG_BG, MUTED, PAPER, SURFACE, TEAL_SOFT,
-                                      WELCOME_BG, build_stylesheet, serif_heading_font)
+                                      WELCOME_BG, brand_icon, brand_pixmap, build_stylesheet, serif_heading_font)
 
 
 app = qt_app()
@@ -93,6 +93,69 @@ class NativeThemeTest(unittest.TestCase):
             self.assertNotEqual(before, after)
         self.assertTrue(checked.isChecked())
         dialog.close()
+
+    def test_window_outline_thickness_stays_constant_across_resizes_and_fractional_scales(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        script = """
+import math, sys
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QApplication, QDialog
+from paperassist.native.dialogs import setup_dialog
+from paperassist.native.theme import DIALOG_BG, WINDOW_BORDER, apply_theme
+
+app = QApplication([])
+apply_theme(app)
+dialog = QDialog()
+setup_dialog(dialog, "Outline")
+dialog.show()
+for w in range(680, 686):
+    for h in range(560, 566):
+        dialog.resize(w, h)
+        app.processEvents()
+        img = dialog.grab().toImage()
+        dpr = img.devicePixelRatio()
+        t = max(1, math.floor(dpr + 0.5))
+        iw, ih = img.width(), img.height()
+        cx, cy = iw // 2, ih // 2
+        border = QColor(WINDOW_BORDER)
+        bg = QColor(DIALOG_BG)
+        edges = (
+            [img.pixelColor(x, cy) for x in range(t + 1)],
+            [img.pixelColor(iw - 1 - x, cy) for x in range(t + 1)],
+            [img.pixelColor(cx, y) for y in range(t + 1)],
+            [img.pixelColor(cx, ih - 1 - y) for y in range(t + 1)],
+        )
+        for idx, samples in enumerate(edges):
+            if samples[:t] != [border] * t or samples[t] != bg:
+                raise AssertionError((w, h, dpr, t, idx, [c.name() for c in samples]))
+dialog.close()
+"""
+        tests_dir = str(Path(__file__).resolve().parent)
+        for scale in ("1.25", "1.5"):
+            with self.subTest(scale=scale):
+                env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_SCALE_FACTOR": scale, "PYTHONPATH": tests_dir}
+                res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_brand_icon_renders_transparent_corners_and_opaque_artwork(self):
+        for size in (24, 64):
+            with self.subTest(size=size):
+                ic = brand_icon(size)
+                self.assertFalse(ic.isNull())
+                img = ic.pixmap(size, size).toImage()
+                self.assertFalse(img.isNull())
+                self.assertEqual(img.pixelColor(0, 0).alpha(), 0)
+                center = img.pixelColor(img.width() // 2, img.height() // 2)
+                self.assertEqual(center.alpha(), 255)
+        pm = brand_pixmap(56)
+        self.assertFalse(pm.isNull())
+        pm_img = pm.toImage()
+        self.assertEqual(pm_img.pixelColor(0, 0).alpha(), 0)
+        self.assertEqual(pm_img.pixelColor(pm_img.width() // 2, pm_img.height() // 2).alpha(), 255)
 
 
 if __name__ == '__main__':

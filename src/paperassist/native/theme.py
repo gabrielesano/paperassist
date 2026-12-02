@@ -1,7 +1,12 @@
 """Warm-paper visual tokens, HiDPI vector icons, QSS, interface zoom, and wrapping FlowLayout."""
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QLayout, QProxyStyle, QSizeGrip, QStyle
+from functools import lru_cache
+import math
+from pathlib import Path
+import sys
+
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtWidgets import QApplication, QLayout, QProxyStyle, QSizeGrip, QStyle, QWidget
 
 from paperassist.settings import ZOOM_CHOICES
 
@@ -115,28 +120,110 @@ def style_resize_grip(container):
     grip.setAccessibleName("Resize window")
 
 
-def brand_icon(size=22):
-    """The 22x22 deep-teal badge with a white Georgia 'P' mark."""
-    dpr = 2.0
+class _WindowOutline(QWidget):
+    """Draw a crisp device-pixel border so contour thickness stays constant across resizes and fractional scales."""
+
+    def __init__(self, container):
+        super().__init__(container)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        container.installEventFilter(self)
+        self._sync(container.rect())
+
+    def _sync(self, rect):
+        self.setGeometry(rect)
+        local = self.rect()
+        if local.width() > 4 and local.height() > 4:
+            self.setMask(QRegion(local).subtracted(QRegion(local.adjusted(2, 2, -2, -2))))
+        else:
+            self.clearMask()
+        self.raise_()
+
+    def eventFilter(self, watched, event):
+        if watched is self.parent():
+            kind = event.type()
+            if kind in (QEvent.Resize, QEvent.Show):
+                self._sync(watched.rect())
+            elif kind == QEvent.ChildAdded and event.child() is not self:
+                self.raise_()
+            elif kind == QEvent.DevicePixelRatioChange:
+                self.update()
+        return False
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        dpr = self.devicePixelRatioF() or 1.0
+        painter.scale(1.0 / dpr, 1.0 / dpr)
+        dw = math.floor(self.width() * dpr + 0.5)
+        dh = math.floor(self.height() * dpr + 0.5)
+        thickness = max(1, math.floor(dpr + 0.5))
+        color = QColor(WINDOW_BORDER)
+        painter.fillRect(0, 0, dw, thickness, color)
+        painter.fillRect(0, dh - thickness, dw, thickness, color)
+        painter.fillRect(0, 0, thickness, dh, color)
+        painter.fillRect(dw - thickness, 0, thickness, dh, color)
+        painter.end()
+
+
+def install_window_outline(container):
+    """Keep a uniform-thickness device-pixel outline around a top-level window or dialog."""
+    if getattr(container, "_window_outline", None) is None:
+        container._window_outline = _WindowOutline(container)
+    return container._window_outline
+
+
+_BRAND_ICON_PATH = Path(__file__).resolve().parent / "assets" / "paperassist.png"
+
+
+@lru_cache(maxsize=1)
+def _brand_icon_image():
+    path = _BRAND_ICON_PATH
+    if not path.is_file() and (meipass := getattr(sys, "_MEIPASS", None)):
+        path = Path(meipass) / "paperassist" / "native" / "assets" / "paperassist.png"
+    image = QImage(str(path))
+    if image.isNull():
+        raise FileNotFoundError(f"Application icon asset missing or unreadable: {path}")
+    return image
+
+
+def brand_pixmap(size, dpr=2.0, inset=0.0):
+    """Render the PaperAssist badge into a HiDPI QPixmap at the requested logical size."""
     px = round(size * dpr)
     pixmap = QPixmap(px, px)
     pixmap.setDevicePixelRatio(dpr)
     pixmap.fill(Qt.transparent)
+    inner = max(1, round((size - 2 * inset) * dpr))
+    scaled = _brand_icon_image().scaled(inner, inner, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setRenderHint(QPainter.TextAntialiasing)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor(TEAL))
-    painter.drawRoundedRect(QRectF(0.5, 0.5, size - 1, size - 1), 4.0, 4.0)
-    font = QFont("Georgia")
-    font.setStyleHint(QFont.Serif)
-    font.setPixelSize(round(size * 0.66))
-    font.setBold(True)
-    painter.setFont(font)
-    painter.setPen(QColor("#ffffff"))
-    painter.drawText(QRectF(0, -0.5, size, size), Qt.AlignCenter, "P")
+    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+    ox = (px - scaled.width()) / (2.0 * dpr)
+    oy = (px - scaled.height()) / (2.0 * dpr)
+    painter.drawImage(QRectF(ox, oy, scaled.width() / dpr, scaled.height() / dpr), scaled)
     painter.end()
-    return QIcon(pixmap)
+    return pixmap
+
+
+def brand_icon(size=22):
+    """PaperAssist application badge rendered from the bundled master icon."""
+    result = QIcon()
+    if size >= 48:
+        source = _brand_icon_image()
+        for px in (16, 24, 32, 48, 64, 128, 256):
+            pad = max(0, round(px * 12 / 256)) if px >= 32 else 1
+            inner = max(1, px - 2 * pad)
+            canvas = QImage(px, px, QImage.Format_ARGB32_Premultiplied)
+            canvas.fill(Qt.transparent)
+            scaled = source.scaled(inner, inner, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter = QPainter(canvas)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawImage(QRectF((px - scaled.width()) / 2.0, (px - scaled.height()) / 2.0,
+                                     scaled.width(), scaled.height()), scaled)
+            painter.end()
+            result.addPixmap(QPixmap.fromImage(canvas))
+    else:
+        result.addPixmap(brand_pixmap(size, dpr=2.0))
+    return result
 
 
 def icon(name, color=INK, size=16):
@@ -302,7 +389,6 @@ APP_STYLE = f"""
 QMainWindow {{
     background: {PAPER};
     color: {INK};
-    border: 1px solid {WINDOW_BORDER};
 }}
 QToolBar {{
     background: {SURFACE};
@@ -345,7 +431,7 @@ QToolButton:disabled {{
 }}
 QToolButton#brand-button {{
     font-weight: 700;
-    padding: 4px 8px 4px 5px;
+    padding: 2px 8px 2px 5px;
 }}
 QToolButton#save-button[dirty="true"] {{
     background: {TEAL};
@@ -710,7 +796,6 @@ QProgressBar::chunk {{
 QDialog {{
     background: {DIALOG_BG};
     color: {INK};
-    border: 1px solid {WINDOW_BORDER};
 }}
 QFrame#source-row, QFrame#acquire-row {{
     border-bottom: 1px solid {LINE};
@@ -740,7 +825,7 @@ QLabel[headingScale="dialog"] {{ font-size: {heading_size}; }}
 QWidget#welcome-screen QLabel[headingScale="welcome"] {{ font-size: {welcome_size}; }}
 QToolBar {{ spacing: {round(2 * zoom)}px; padding: {round(3 * zoom)}px {round(6 * zoom)}px; }}
 QToolButton {{ padding: {round(4 * zoom)}px {round(6 * zoom)}px; border-radius: {round(3 * zoom)}px; }}
-QToolButton#brand-button {{ padding: {round(4 * zoom)}px {round(8 * zoom)}px {round(4 * zoom)}px {round(5 * zoom)}px; }}
+QToolButton#brand-button {{ padding: {round(2 * zoom)}px {round(8 * zoom)}px {round(2 * zoom)}px {round(5 * zoom)}px; }}
 QToolButton#column-tab {{ padding: {round(6 * zoom)}px {round(8 * zoom)}px; }}
 QPushButton {{ padding: {round(5 * zoom)}px {round(11 * zoom)}px; border-radius: {round(3 * zoom)}px; }}
 QPushButton[link="true"] {{ padding: {round(2 * zoom)}px {round(2 * zoom)}px; }}

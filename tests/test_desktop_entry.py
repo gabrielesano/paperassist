@@ -25,7 +25,7 @@ FROZEN_BINARY = REPO_ROOT / "dist" / "PaperAssist" / "PaperAssist"
 
 # Import helper from generate_icons
 sys.path.insert(0, str(DESKTOP_DIR))
-from generate_icons import quote_exec_path, TEAL, WHITE  # noqa: E402
+from generate_icons import quote_exec_path  # noqa: E402
 
 
 class DesktopEntryTestCase(unittest.TestCase):
@@ -158,7 +158,9 @@ class DesktopEntryTestCase(unittest.TestCase):
         self.assertIn("\\\\", quoted_special)
 
     def test_svg_icon_validity(self) -> None:
-        """Verify scalable SVG icon is valid XML, standard dimensions, teal badge, and serif P."""
+        """Verify scalable SVG icon is valid XML, standard dimensions, and embeds a 256x256 PNG."""
+        import base64
+
         self.assertTrue(SVG_FILE.is_file(), f"Missing SVG icon: {SVG_FILE}")
 
         svg_text = SVG_FILE.read_text(encoding="utf-8")
@@ -172,23 +174,20 @@ class DesktopEntryTestCase(unittest.TestCase):
         self.assertEqual(root.get("height"), "256")
         self.assertEqual(root.get("viewBox"), "0 0 256 256")
 
-        # Color token checks matching src/paperassist/native/theme.py
-        self.assertIn(TEAL, svg_text, f"SVG icon must use visual token TEAL ({TEAL})")
-        self.assertIn(WHITE, svg_text, f"SVG icon must use text color WHITE ({WHITE})")
+        titles = [e for e in root.iter() if e.tag.endswith("title")]
+        self.assertTrue(titles and titles[0].text == "PaperAssist")
 
-        # Check for badge rect and serif text
-        rects = [e for e in root.iter() if e.tag.endswith("rect")]
-        self.assertTrue(len(rects) >= 1, "SVG must contain badge rect")
-        badge = rects[0]
-        self.assertEqual(badge.get("fill"), TEAL)
-        self.assertEqual(badge.get("rx"), "44")
-
-        texts = [e for e in root.iter() if e.tag.endswith("text")]
-        self.assertTrue(len(texts) >= 1, "SVG must contain P text mark")
-        self.assertEqual(texts[0].text, "P")
+        images = [e for e in root.iter() if e.tag.endswith("image")]
+        self.assertTrue(len(images) >= 1, "SVG must contain embedded PNG image")
+        href = images[0].get("href") or images[0].get("{http://www.w3.org/1999/xlink}href") or ""
+        prefix = "data:image/png;base64,"
+        self.assertTrue(href.startswith(prefix), "SVG image must embed base64 PNG data")
+        decoded = base64.b64decode(href[len(prefix):])
+        self.assertEqual(decoded[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack(">II", decoded[16:24]), (256, 256))
 
     def test_png_icon_magic_and_dimensions(self) -> None:
-        """Verify PNG icon has standard magic bytes, 256x256 dimensions, and visual tokens."""
+        """Verify PNG icon has standard magic bytes, 256x256 dimensions, and artwork tokens."""
         self.assertTrue(PNG_FILE.is_file(), f"Missing PNG icon: {PNG_FILE}")
 
         png_data = PNG_FILE.read_bytes()
@@ -213,11 +212,23 @@ class DesktopEntryTestCase(unittest.TestCase):
         self.assertEqual(qimg.height(), 256)
         self.assertTrue(qimg.hasAlphaChannel())
 
-        # Top-left corner outside rounded rect is transparent
-        self.assertEqual(qimg.pixelColor(0, 0).alpha(), 0)
+        # All four corners outside rounded badge are transparent
+        for corner in ((0, 0), (255, 0), (0, 255), (255, 255)):
+            self.assertEqual(qimg.pixelColor(*corner).alpha(), 0)
 
-        # Inside rounded badge is TEAL (#276c65)
-        self.assertEqual(qimg.pixelColor(50, 50).name(), TEAL)
+        # Inside badge is opaque dark warm brown
+        badge_px = qimg.pixelColor(32, 128)
+        self.assertEqual(badge_px.alpha(), 255)
+        self.assertGreater(badge_px.red(), badge_px.blue())
+        self.assertLess(badge_px.lightness(), 120)
+
+        # Center area contains brighter cream/gold artwork (non-uniform badge)
+        has_light_artwork = any(
+            qimg.pixelColor(x, y).lightness() > 180
+            for y in range(88, 168, 4)
+            for x in range(88, 168, 4)
+        )
+        self.assertTrue(has_light_artwork)
 
     def test_generate_icons_script(self) -> None:
         """Verify generate_icons.py generates both SVG and PNG deterministically."""
