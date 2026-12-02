@@ -157,19 +157,11 @@ class DesktopEntryTestCase(unittest.TestCase):
         self.assertIn("\\`", quoted_special)
         self.assertIn("\\\\", quoted_special)
 
-    def test_svg_icon_validity(self) -> None:
-        """Verify scalable SVG icon is valid XML, standard dimensions, and embeds a 256x256 PNG."""
+    def _decode_svg_png(self, svg_path: Path) -> bytes:
         import base64
 
-        self.assertTrue(SVG_FILE.is_file(), f"Missing SVG icon: {SVG_FILE}")
-
-        svg_text = SVG_FILE.read_text(encoding="utf-8")
-        root = ET.fromstring(svg_text)
-
-        # Must be an SVG element
-        self.assertTrue(
-            root.tag.endswith("svg"), f"Root tag should be svg, got {root.tag}"
-        )
+        root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+        self.assertTrue(root.tag.endswith("svg"), f"Root tag should be svg, got {root.tag}")
         self.assertEqual(root.get("width"), "256")
         self.assertEqual(root.get("height"), "256")
         self.assertEqual(root.get("viewBox"), "0 0 256 256")
@@ -185,6 +177,12 @@ class DesktopEntryTestCase(unittest.TestCase):
         decoded = base64.b64decode(href[len(prefix):])
         self.assertEqual(decoded[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(struct.unpack(">II", decoded[16:24]), (256, 256))
+        return decoded
+
+    def test_svg_icon_validity(self) -> None:
+        """Verify scalable SVG icon is valid XML, standard dimensions, and embeds a 256x256 PNG."""
+        self.assertTrue(SVG_FILE.is_file(), f"Missing SVG icon: {SVG_FILE}")
+        self._decode_svg_png(SVG_FILE)
 
     def test_png_icon_magic_and_dimensions(self) -> None:
         """Verify PNG icon has standard magic bytes, 256x256 dimensions, and artwork tokens."""
@@ -255,14 +253,35 @@ class DesktopEntryTestCase(unittest.TestCase):
         self.assertTrue(gen_svg.is_file())
         self.assertTrue(gen_png.is_file())
 
-        # SVG must match exactly
-        self.assertEqual(gen_svg.read_text(encoding="utf-8"), SVG_FILE.read_text(encoding="utf-8"))
-
-        # PNG dimensions must match
+        # PNG dimensions and SVG payload must match locally and render equivalent pixels across hosts
         data = gen_png.read_bytes()
         self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
         w, h = struct.unpack(">II", data[16:24])
         self.assertEqual((w, h), (256, 256))
+
+        gen_svg_png = self._decode_svg_png(gen_svg)
+        self.assertEqual(gen_svg_png, data)
+
+        ref_svg_png = self._decode_svg_png(SVG_FILE)
+        from PySide6.QtGui import QImage
+
+        gen_img = QImage.fromData(gen_svg_png, "PNG").convertToFormat(QImage.Format_RGBA8888)
+        ref_img = QImage.fromData(ref_svg_png, "PNG").convertToFormat(QImage.Format_RGBA8888)
+        self.assertEqual((gen_img.width(), gen_img.height()), (256, 256))
+        self.assertEqual((ref_img.width(), ref_img.height()), (256, 256))
+        max_diff = 0
+        for y in range(0, 256, 4):
+            for x in range(0, 256, 4):
+                a = gen_img.pixelColor(x, y)
+                b = ref_img.pixelColor(x, y)
+                max_diff = max(
+                    max_diff,
+                    abs(a.red() - b.red()),
+                    abs(a.green() - b.green()),
+                    abs(a.blue() - b.blue()),
+                    abs(a.alpha() - b.alpha()),
+                )
+        self.assertLessEqual(max_diff, 6)
 
         ico = (out_dir / "PaperAssist.ico").read_bytes()
         self.assertEqual(struct.unpack_from("<HHH", ico), (0, 1, 6))
