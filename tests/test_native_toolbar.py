@@ -162,6 +162,23 @@ class ToolbarTests(unittest.TestCase):
 
 @needs_qt
 class AnnotationBarHeightTests(QtTestCase):
+    def test_hidden_width_control_keeps_its_minimum_height_with_toolbar_margins(self):
+        window = MainWindow(self.client)
+        self.addCleanup(lambda: self.cleanup_window(window))
+        bar = window.annotation_bar
+        bar.setContentsMargins(0, 1, 0, 0)
+        bar.thickness.setMinimumHeight(48)
+        window.show()
+        bar.show()
+        bar.width_action.setVisible(True)
+        self.app.processEvents()
+        height_with_width = bar.height()
+        self.assertGreater(height_with_width, 48)
+
+        bar.width_action.setVisible(False)
+        self.app.processEvents()
+        self.assertEqual(bar.height(), height_with_width)
+
     def test_instrument_row_height_is_stable_across_tools_and_zooms(self):
         window = MainWindow(self.client)
         window.resize(1280, 800)

@@ -1,7 +1,7 @@
 """Annotation tool switchers in the Main bar and a contextual options strip below it."""
 from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QPainter, QPen
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QSpinBox, QToolBar, QToolButton, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSpinBox, QToolBar, QToolButton, QWidget, QWidgetItem
 
 from .theme import INK, TEAL, icon
 
@@ -140,6 +140,10 @@ class AnnotationBar(QToolBar):
         self.thickness.setAccessibleName('Ink thickness')
         self.thickness.valueChanged.connect(lambda value: self.call('set_annotation_width', value))
         self.width_action = self.addWidget(self.thickness)
+        for widget in (self.label, self.thickness):
+            policy = widget.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            widget.setSizePolicy(policy)
 
         self.addSeparator()
         self.remove = self._icon_action('Delete', 'trash', 'Delete selected annotation (Del)', lambda: self.call('delete_annotation'))
@@ -158,14 +162,14 @@ class AnnotationBar(QToolBar):
 
     def _stable_height(self):
         # Hiding contextual controls such as the width spinbox must not shrink the bar or shift the reader viewport.
-        layout = self.layout()
-        margins = layout.contentsMargins() if layout is not None else self.contentsMargins()
+        margins = self.layout().contentsMargins() + self.contentsMargins()
         tallest = 0
         for action in self.actions():
             widget = self.widgetForAction(action)
             if widget is not None:
                 widget.ensurePolished()
-                tallest = max(tallest, widget.sizeHint().height())
+                item = QWidgetItem(widget)
+                tallest = max(tallest, item.sizeHint().height(), item.minimumSize().height())
         return tallest + margins.top() + margins.bottom()
 
     def sizeHint(self):

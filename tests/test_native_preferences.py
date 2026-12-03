@@ -222,6 +222,7 @@ class NativePreferencesTests(QtTestCase):
         bar = self.main_toolbar(window)
         initial_height = bar.height()
         base_font = window.preferences_dialog.base_font.pointSizeF()
+        self.assertEqual(window.app_menu_button.iconSize().width(), 24)
 
         window.show_preferences()
         self.pump()
@@ -230,11 +231,13 @@ class NativePreferencesTests(QtTestCase):
 
         self.assertEqual(settings.preferences(), {"ui_zoom": 1.25})
         self.assertGreater(bar.height(), initial_height)
+        self.assertEqual(window.app_menu_button.iconSize().width(), 30)
         self.assertAlmostEqual(window.app_menu_button.font().pointSizeF(), base_font * 1.25, places=3)
 
         restarted = self.make_window()
         self.assertEqual(restarted.preferences_dialog.zoom_value, 1.25)
         self.assertEqual(restarted.preferences_dialog.size_combo.currentData(), 1.25)
+        self.assertEqual(restarted.app_menu_button.iconSize().width(), 30)
         self.assertAlmostEqual(restarted.app_menu_button.font().pointSizeF(), base_font * 1.25, places=3)
 
     def test_parse_zoom_rejects_unlisted_and_boolean_values(self):

@@ -174,6 +174,7 @@ def install_window_outline(container):
 
 
 _BRAND_ICON_PATH = Path(__file__).resolve().parent / "assets" / "paperassist.png"
+_BRAND_BUTTON_ICON_SIZE = 24
 
 
 @lru_cache(maxsize=1)
@@ -432,6 +433,7 @@ QToolButton:disabled {{
 QToolButton#brand-button {{
     font-weight: 700;
     padding: 2px 8px 2px 5px;
+    qproperty-iconSize: {_BRAND_BUTTON_ICON_SIZE}px {_BRAND_BUTTON_ICON_SIZE}px;
 }}
 QToolButton#save-button[dirty="true"] {{
     background: {TEAL};
@@ -811,6 +813,7 @@ QFrame#preferences-library-confirm {{
 
 
 def _zoom_rules(font, zoom):
+    brand_icon_size = round(_BRAND_BUTTON_ICON_SIZE * zoom)
     size = (f"{font.pointSizeF() * zoom:g}pt" if font.pointSizeF() > 0
             else f"{max(1, round((font.pixelSize() or 13) * zoom))}px")
     heading_size = (f"{font.pointSizeF() * zoom * 1.55:g}pt" if font.pointSizeF() > 0
@@ -825,7 +828,10 @@ QLabel[headingScale="dialog"] {{ font-size: {heading_size}; }}
 QWidget#welcome-screen QLabel[headingScale="welcome"] {{ font-size: {welcome_size}; }}
 QToolBar {{ spacing: {round(2 * zoom)}px; padding: {round(3 * zoom)}px {round(6 * zoom)}px; }}
 QToolButton {{ padding: {round(4 * zoom)}px {round(6 * zoom)}px; border-radius: {round(3 * zoom)}px; }}
-QToolButton#brand-button {{ padding: {round(2 * zoom)}px {round(8 * zoom)}px {round(2 * zoom)}px {round(5 * zoom)}px; }}
+QToolButton#brand-button {{
+    padding: {round(2 * zoom)}px {round(8 * zoom)}px {round(2 * zoom)}px {round(5 * zoom)}px;
+    qproperty-iconSize: {brand_icon_size}px {brand_icon_size}px;
+}}
 QToolButton#column-tab {{ padding: {round(6 * zoom)}px {round(8 * zoom)}px; }}
 QPushButton {{ padding: {round(5 * zoom)}px {round(11 * zoom)}px; border-radius: {round(3 * zoom)}px; }}
 QPushButton[link="true"] {{ padding: {round(2 * zoom)}px {round(2 * zoom)}px; }}
