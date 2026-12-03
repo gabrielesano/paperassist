@@ -382,6 +382,8 @@ class LibraryDialog(QDialog):
 
     # ---- list -----------------------------------------------------------------------------
     def refresh(self, *, reload_counts=True):
+        # This refresh already applies the current query, including any pending search edit.
+        self.typing.stop()
         selected, current = set(self.selected_ids()), self.selected_id()
         query = self.search.text()
         documents = self.workspace.library.list_documents(query, lightweight=True)

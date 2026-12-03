@@ -397,7 +397,10 @@ class LibraryDialogTests(MetadataCase):
             self.pump(lambda: self.dialog.watcher is None)
             self.assertEqual({call.args[0] for call in refresh.call_args_list}, {docs[0]["id"], docs[2]["id"]})
         self.dialog.search.setText("alpha")
+        self.assertTrue(self.dialog.typing.isActive())
         self.dialog.refresh()
+        self.assertFalse(self.dialog.typing.isActive())
+        self.assertEqual(self.titles(), ["alpha"])
         with patch.object(self.library, "refresh_metadata", wraps=original) as refresh:
             self.dialog.refresh_all.trigger()
             self.pump(lambda: self.dialog.watcher is None)
