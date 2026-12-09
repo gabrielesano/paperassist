@@ -2,6 +2,7 @@
 import atexit
 import io
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -71,6 +72,40 @@ def make_pdf(path, pages=4, rotate=0):
     return path
 
 
+def _ensure_offscreen_fonts(app):
+    """Register standard Windows TrueType fonts under Qt's offscreen FreeType database."""
+    if sys.platform != "win32" or app.platformName() != "offscreen":
+        return
+    if getattr(app, "_offscreen_fonts_loaded", False):
+        return
+    app._offscreen_fonts_loaded = True
+    from PySide6.QtGui import QFont, QFontDatabase
+
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    loaded = set()
+    for filename in (
+        "segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf",
+        "arial.ttf", "arialbd.ttf",
+        "georgia.ttf", "georgiab.ttf",
+        "consola.ttf", "consolab.ttf",
+    ):
+        candidate = fonts_dir / filename
+        if not candidate.is_file():
+            continue
+        font_id = QFontDatabase.addApplicationFont(str(candidate))
+        if font_id < 0:
+            try:
+                font_id = QFontDatabase.addApplicationFontFromData(candidate.read_bytes())
+            except OSError:
+                font_id = -1
+        if font_id >= 0:
+            loaded.update(QFontDatabase.applicationFontFamilies(font_id))
+    for family in ("Segoe UI", "Arial"):
+        if family in loaded or family in QFontDatabase.families():
+            app.setFont(QFont(family, 9))
+            break
+
+
 def qt_app():
     from PySide6.QtWidgets import QApplication
     from paperassist.native.theme import apply_theme
@@ -78,9 +113,12 @@ def qt_app():
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
+        _ensure_offscreen_fonts(app)
         apply_theme(app)
-    elif not app.styleSheet():
-        apply_theme(app)
+    else:
+        _ensure_offscreen_fonts(app)
+        if not app.styleSheet():
+            apply_theme(app)
     return app
 
 
