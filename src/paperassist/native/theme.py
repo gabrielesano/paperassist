@@ -876,5 +876,8 @@ def apply_theme(app=None, base_font=None, zoom=1.0):
     app = app or QApplication.instance()
     if app is None:
         return
+    if not getattr(app, "_fusion_style_set", False):
+        app.setStyle("Fusion")
+        app._fusion_style_set = True
     _THEME_GENERATION += 1
     app.setStyleSheet(build_stylesheet(base_font or app.font(), zoom))

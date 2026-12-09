@@ -7,8 +7,8 @@ from paperassist.library import Library
 from support import QtTestCase, make_pdf, needs_qt, pdf_available
 
 if pdf_available:
-    from PySide6.QtCore import QEvent, QPoint, Qt
-    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QContextMenuEvent, QMouseEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
 
@@ -165,14 +165,33 @@ class NativeBookmarksTests(QtTestCase):
         self.pump()
         self.assertIsNone(view._hovered_bookmark)
 
-        # Hover again (move cursor away first so Qt dispatches a fresh move event) and click ×
-        QTest.mouseMove(view.viewport(), QPoint(10, 10))
-        QTest.mouseMove(view.viewport(), hover_pos)
+        # Hover again (dispatch MouseMove directly so macOS Cocoa does not coalesce zero-delta warps) and click ×
+        QApplication.sendEvent(
+            view.viewport(),
+            QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(hover_pos),
+                QPointF(view.viewport().mapToGlobal(hover_pos)),
+                Qt.NoButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            ),
+        )
         self.pump()
         hovered = next(item for item in view._bookmark_geometries() if item["bookmark"]["id"] == b1["id"])
         self.assertFalse(hovered["delete_rect"].isNull())
         delete_pos = hovered["delete_rect"].center().toPoint()
-        QTest.mouseMove(view.viewport(), delete_pos)
+        QApplication.sendEvent(
+            view.viewport(),
+            QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(delete_pos),
+                QPointF(view.viewport().mapToGlobal(delete_pos)),
+                Qt.NoButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            ),
+        )
         QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, delete_pos)
         self.pump()
         self.assertEqual([b["id"] for b in view.bookmarks_model.bookmarks], [b2["id"]])

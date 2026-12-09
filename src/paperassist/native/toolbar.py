@@ -136,7 +136,7 @@ class _Overflow(QObject):
         super().__init__(toolbar)
         self.toolbar = toolbar
         # Qt's toolbar layout reserves the style metric, regardless of CSS minimum widths.
-        self.style = style = _ToolbarStyle(QApplication.style().name())
+        self.style = style = _ToolbarStyle(QApplication.style().name() or "fusion")
         # Widget actions can consult the style while the toolbar releases their widgets.
         style.setParent(QApplication.instance())
         toolbar.destroyed.connect(style.deleteLater)

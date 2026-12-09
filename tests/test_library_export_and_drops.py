@@ -7,7 +7,7 @@ from unittest.mock import patch
 from support import QtTestCase, make_pdf, needs_qt, pdf_available
 
 if pdf_available:
-    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent
     from PySide6.QtWidgets import QApplication, QFileDialog
 
@@ -94,13 +94,13 @@ class LibraryExportAndDropsTests(QtTestCase):
 
         # Non-PDF file is rejected on drag enter.
         bad_mime = _mime_for_paths(txt_file)
-        bad_enter = QDragEnterEvent(QPointF(20, 20), Qt.CopyAction, bad_mime, Qt.LeftButton, Qt.NoModifier)
+        bad_enter = QDragEnterEvent(QPoint(20, 20), Qt.CopyAction, bad_mime, Qt.LeftButton, Qt.NoModifier)
         dialog.dragEnterEvent(bad_enter)
         self.assertFalse(bad_enter.isAccepted())
 
         # PDF file + folder is accepted and stages select_import.
         mime = _mime_for_paths(dropped_pdf, drop_folder, txt_file)
-        enter = QDragEnterEvent(QPointF(20, 20), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        enter = QDragEnterEvent(QPoint(20, 20), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
         dialog.dragEnterEvent(enter)
         self.assertTrue(enter.isAccepted())
 
@@ -116,7 +116,7 @@ class LibraryExportAndDropsTests(QtTestCase):
         dialog._discard_selection()
         dialog.watcher = object()
         busy_mime = _mime_for_paths(dropped_pdf)
-        busy_enter = QDragEnterEvent(QPointF(20, 20), Qt.CopyAction, busy_mime, Qt.LeftButton, Qt.NoModifier)
+        busy_enter = QDragEnterEvent(QPoint(20, 20), Qt.CopyAction, busy_mime, Qt.LeftButton, Qt.NoModifier)
         dialog.dragEnterEvent(busy_enter)
         self.assertFalse(busy_enter.isAccepted())
         busy_drop = QDropEvent(QPointF(20, 20), Qt.CopyAction, busy_mime, Qt.LeftButton, Qt.NoModifier)
