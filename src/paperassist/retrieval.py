@@ -15,7 +15,6 @@ from pypdf import PdfReader
 
 from paperassist import http_client
 from paperassist.citation import (
-    DOI,
     arxiv_id,
     fingerprint,
     first_surname,

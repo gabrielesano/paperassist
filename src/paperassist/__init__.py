@@ -1,7 +1,7 @@
 """PaperAssist: a local research paper reader."""
 import logging
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 
 def _allow_pypdf_warning(record):

@@ -29,6 +29,12 @@ throttling, and consolidates the native UI and packaging stack. See
 
 ## Completed transitions and automated acceptance
 
+- Prepared `0.6.0` with persistent per-PDF bookmarks and the left-sidebar
+  Bookmarks manager, saved comment editing, double/triple-click reader
+  selection, active-section outline tracking, drag-and-drop PDF opening/import,
+  **Export PDF…**, high-zoom boundary scale stability, lean reference-resolution
+  projections, and modularized bibliography extraction. See the
+  [release notes](releases/0.6.0.md).
 - Prepared `0.5.0` with the updated application icon (toolbar, About dialog,
   and platform packages), References panel sorting, expanded anchor-based Back
   history and mouse Back button support, `Select` (`S`) shortcut, stable

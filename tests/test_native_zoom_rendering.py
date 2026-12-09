@@ -83,3 +83,47 @@ class ZoomRenderingTests(QtTestCase):
                 view.release()
                 view.close()
                 doc.pdf.close()
+
+    def test_page_boundary_crossing_at_400_percent_keeps_scale_and_avoids_redundant_rerender(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = make_pdf(Path(folder) / "paper.pdf", pages=3)
+            doc = PdfDocument(FileSource(path))
+
+            class HiDpiView(PdfView):
+                def devicePixelRatioF(self):
+                    return 2.0
+
+            view = HiDpiView(doc, self.client)
+            view.resize(700, 600)
+            view.show()
+            try:
+                self.pump(lambda: view.has_page(0))
+                view.cache.budget = 64 * 1024 * 1024
+                view._set_zoom(4.0)
+                view.goto(0, 0)
+                self.assertEqual(view.visible_pages(), [0])
+                scale_single = view._render_plan()[0]
+                self.pump(lambda: view.has_page(0))
+                page0_entry = view.cache.get(0)
+
+                # Scroll across the page 0 / page 1 boundary.
+                requested = []
+                original_want = view.client.want
+                def record_want(doc_id, jobs):
+                    requested.extend(jobs)
+                    return original_want(doc_id, jobs)
+                view.client.want = record_want
+                try:
+                    view.verticalScrollBar().setValue(int(view.pages.tops[1] - view.viewport().height() / 2))
+                    self.assertEqual(view.visible_pages(), [0, 1])
+                    scale_boundary = view._render_plan()[0]
+                    self.assertEqual(scale_single, scale_boundary)
+                    self.assertNotIn(0, [page for page, _ in requested])
+                    self.pump(lambda: all(view.has_page(p) for p in (0, 1)))
+                    self.assertIs(view.cache.get(0), page0_entry)
+                finally:
+                    view.client.want = original_want
+            finally:
+                view.release()
+                view.close()
+                doc.pdf.close()

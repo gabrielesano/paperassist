@@ -1837,3 +1837,23 @@ class OcrAndUnheadedBibliographyTests(unittest.TestCase):
         self.assertEqual([r['citation_count'] for r in refs], [1, 1])
         self.assertEqual(citation_matches(refs, '(ACME, 1982)'), [refs[0]])
         self.assertEqual(citation_matches(refs, '(Space Data Workshop. 1983)'), [refs[1]])
+
+    def test_catalog_documents_uses_resolution_projection_on_library(self):
+        from paperassist.references import _catalog_documents
+
+        with TemporaryDirectory() as directory:
+            with Catalog(Path(directory)) as library:
+                with patch.object(library, 'list_resolution_documents', return_value=[{'id': 1}]) as res_docs, \
+                     patch.object(library, 'list_documents', side_effect=AssertionError('should not call list_documents')):
+                    self.assertEqual(_catalog_documents(library), [{'id': 1}])
+                res_docs.assert_called_once_with()
+
+            class SubclassLibrary(Catalog):
+                def list_documents(self, query='', *, lightweight=False):
+                    return [{'id': 2}]
+
+            with SubclassLibrary(Path(directory)) as subclass:
+                with patch.object(subclass, 'list_resolution_documents',
+                                  side_effect=AssertionError('should not call list_resolution_documents')):
+                    self.assertEqual(_catalog_documents(subclass), [{'id': 2}])
+

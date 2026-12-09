@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QLayout, QProxyStyle, QSizeGrip, QStyle, QWidget
 
@@ -26,6 +26,10 @@ WINDOW_BORDER = "#7b8c82"
 INPUT_BORDER = "#ccd7cd"
 ERROR_INK = "#8a3a1c"
 OK_INK = "#315c54"
+BOOKMARK_RED = "#c0322b"
+BOOKMARK_RED_HOVER = "#a3221c"
+BOOKMARK_RED_INACTIVE = "#d14e46"
+BOOKMARK_BORDER = "#8d201a"
 
 # AA-contrast status pairs: (3px left accent border, pale row background, status text color).
 TONE_LOCAL = (TEAL, "#eaf3ef", "#235c55")
@@ -300,6 +304,17 @@ def icon(name, color=INK, size=16):
         painter.drawLine(QPoint(3, 4), QPoint(13, 4))
         painter.drawLine(QPoint(6, 2), QPoint(10, 2))
         painter.drawRoundedRect(QRectF(4.5, 4.2, 7.0, 9.3), 1.0, 1.0)
+    elif name == "bookmark":
+        path = QPainterPath(QPointF(4.2, 2.5))
+        path.lineTo(s - 4.2, 2.5)
+        path.lineTo(s - 4.2, s - 2.5)
+        path.lineTo(s / 2.0, s - 5.5)
+        path.lineTo(4.2, s - 2.5)
+        path.closeSubpath()
+        if str(color).lower() == BOOKMARK_RED.lower():
+            painter.setPen(QPen(QColor(BOOKMARK_BORDER), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(QColor(color))
+        painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)
 
@@ -575,7 +590,8 @@ QToolButton#tab-close-button:focus {{
 QToolButton#tab-close-button:hover {{
     background: #dce3dd;
 }}
-QScrollArea#comments-scroll, QScrollArea#comments-scroll > QWidget > QWidget {{
+QScrollArea#comments-scroll, QScrollArea#comments-scroll > QWidget > QWidget,
+QScrollArea#bookmarks-scroll, QScrollArea#bookmarks-scroll > QWidget > QWidget {{
     background: {PAPER};
     border: 0;
 }}
@@ -750,6 +766,13 @@ QWidget#comment-row {{
 QWidget#comment-row[selected="true"] {{
     background: #e6eeeb;
     border-left: 3px solid {TEAL};
+}}
+QWidget#bookmark-row {{
+    border-bottom: 1px solid {LINE};
+}}
+QWidget#bookmark-row[selected="true"] {{
+    background: #f5ebe9;
+    border-left: 3px solid {BOOKMARK_RED};
 }}
 QLabel#comment-quote {{
     color: {MUTED};

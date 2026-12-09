@@ -608,18 +608,15 @@ class WindowEditingTests(QtTestCase):
         self.assertEqual(len(view.doc.annotations(0)), 2)
 
     def test_edits_while_highlights_are_hidden_keep_them_hidden_in_the_render_copy(self):
-        from paperassist.native import annotations
         view = self.open("hidden-edit")
         self.highlight(view)
-        with patch.object(annotations, "without_highlights", wraps=annotations.without_highlights) as stripped, \
-             patch.object(view.client, "open", wraps=view.client.open) as reopened:
+        with patch.object(view.client, "open", wraps=view.client.open) as reopened:
             view.set_highlights_visible(False)
             self.pump(lambda: view.has_page(0))
             reopened.assert_not_called()
             self.bar.draw.trigger()
             self.drag(view, [self.point(view, 0, 50, 300), self.point(view, 0, 120, 340)])
             self.pump(lambda: view.has_page(0))
-            stripped.assert_not_called()
         self.assertEqual([a['subtype'] for a in view.doc.annotations(0)], ['highlight', 'ink'])  # the document keeps both
         self.assertFalse(view.highlights_visible)
         hidden = view.doc.pdf.render(0, 1.0, highlights=False)
@@ -761,6 +758,118 @@ class WindowEditingTests(QtTestCase):
         highlights = [a for a in view.doc.annotations(0) if a["subtype"] == "highlight"]
         self.assertEqual(len(highlights), 1)
         self.assertGreaterEqual(highlights[0]["rect"].x0, 318)
+
+    def test_double_click_selects_word_blank_margin_does_nothing_and_triple_click_selects_column_line(self):
+        view = self.open("multi-click", two_columns)
+        words = view.doc.words(0)
+        left_idx = next(i for i, w in enumerate(words) if w[4] == "column" and w[0] < 180)
+        left_pos = self.word_point(view, 0, left_idx)
+
+        # Double-click in a blank margin leaves no selection.
+        blank_pos = self.point(view, 0, 385, 480)
+        QTest.mouseDClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, blank_pos)
+        self.assertEqual(view.selected_text(), "")
+        self.assertIsNone(view.selection)
+
+        # Double-click on a word selects only that word.
+        QTest.mouseDClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, left_pos)
+        self.assertEqual(view.selected_text(), "column")
+
+        # Triple-click selects only the visual line in the left column, not the right column across the gutter.
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, left_pos)
+        self.assertEqual(view.selected_text(), "left column line 0 words")
+
+        # Right column double-click then triple-click stays within the right column line.
+        right_idx = next(i for i, w in enumerate(words) if w[4] == "column" and w[0] > 200)
+        right_pos = self.word_point(view, 0, right_idx)
+        QTest.mouseDClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, right_pos)
+        self.assertEqual(view.selected_text(), "column")
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, right_pos)
+        self.assertEqual(view.selected_text(), "right column line 0 words")
+
+    def test_try_link_at_is_non_blocking_when_pdf_lock_is_held_and_uses_cache(self):
+        import threading
+        import time
+        from paperassist.native.engine import _PDF_LOCK
+
+        def with_link(path):
+            from pypdf.generic import TextStringObject
+            writer = PdfWriter()
+            writer.add_blank_page(400, 500)
+            link = DictionaryObject({
+                NameObject('/Type'): NameObject('/Annot'),
+                NameObject('/Subtype'): NameObject('/Link'),
+                NameObject('/Rect'): RectangleObject((50, 380, 150, 420)),
+                NameObject('/A'): DictionaryObject({
+                    NameObject('/S'): NameObject('/URI'),
+                    NameObject('/URI'): TextStringObject('https://example.org'),
+                }),
+            })
+            writer.add_annotation(0, link)
+            writer.write(path)
+            return path
+
+        view = self.open("try-link", with_link)
+        doc = view.doc
+        doc._links.clear()
+
+        def hold_lock():
+            acquired, release = threading.Event(), threading.Event()
+            def worker():
+                with _PDF_LOCK:
+                    acquired.set()
+                    release.wait(5)
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            self.assertTrue(acquired.wait(2))
+            return thread, release
+
+        # Uncached page: returns None immediately while another thread holds _PDF_LOCK.
+        thread, release = hold_lock()
+        try:
+            t0 = time.monotonic()
+            self.assertIsNone(doc.try_link_at(0, 100, 100))
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            release.set()
+            thread.join(2)
+
+        # Populate cache, then verify cached lookup still returns the link while _PDF_LOCK is held.
+        self.assertEqual(len(doc.links(0)), 1)
+        rect = doc.links(0)[0].rect
+        cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+        thread, release = hold_lock()
+        try:
+            t0 = time.monotonic()
+            hit = doc.try_link_at(0, cx, cy)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertIsNotNone(hit)
+        finally:
+            release.set()
+            thread.join(2)
+
+    def test_rapid_ink_width_updates_coalesce_into_one_undo_step_and_one_trailer(self):
+        view = self.open("coalesce-width")
+        doc = view.doc
+        doc.add_ink(0, [[(40, 40), (140, 140)]], width=2)
+        index = doc.annotations(0)[0]['index']
+        base_len = len(doc.pdf.data)
+        base_eof = doc.pdf.data.count(b'%%EOF')
+        for width in (3, 4, 5, 6):
+            self.assertTrue(doc.update_annotation(0, index, width=width))
+        self.assertEqual(doc.annotations(0)[0]['width'], 6)
+        self.assertEqual(len(doc._undo), 2)  # add_ink + single coalesced width update
+        self.assertEqual(doc.pdf.data.count(b'%%EOF'), base_eof + 1)
+        # Spinning back to the starting width within the coalesce window cancels the burst cleanly.
+        self.assertTrue(doc.update_annotation(0, index, width=2))
+        self.assertEqual(doc.annotations(0)[0]['width'], 2)
+        self.assertEqual(len(doc._undo), 1)
+        self.assertEqual(len(doc.pdf.data), base_len)
+        for width in (3, 6):
+            self.assertTrue(doc.update_annotation(0, index, width=width))
+        self.assertEqual(len(doc._undo), 2)
+        doc.undo()
+        self.assertEqual(doc.annotations(0)[0]['width'], 2)
 
 
 _FOREIGN_STROKES = [[(10, 20), (110, 120)], [(30, 140), (130, 240)]]

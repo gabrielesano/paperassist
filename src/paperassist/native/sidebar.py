@@ -10,19 +10,20 @@ class ColumnTab(QToolButton):
         return self.sizeHint()
 
 
-class DetailsPanel(QWidget):
-    """References stay on the main paper while Comments follow the active pane."""
+class _ModeSwitchPanel(QWidget):
+    """Shared two-tab stacked switcher for side columns."""
 
-    def __init__(self, references, comments):
+    def __init__(self, tabs, default_mode):
         super().__init__()
-        self.mode = "references"
+        self._modes = [mode for mode, _, _ in tabs]
+        self.mode = default_mode
         self.stack = QStackedWidget()
         self.buttons = {}
         self.tab_bar = QWidget()
         row = QHBoxLayout(self.tab_bar)
         row.setContentsMargins(2, 0, 0, 0)
         row.setSpacing(2)
-        for mode, title, panel in (("references", "References", references), ("comments", "Comments", comments)):
+        for mode, title, panel in tabs:
             button = ColumnTab(text=title, checkable=True, objectName="column-tab")
             button.clicked.connect(lambda _=False, mode=mode: self.show_mode(mode))
             self.buttons[mode] = button
@@ -33,13 +34,27 @@ class DetailsPanel(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         column.addWidget(self.stack, 1)
-        self.show_mode("references")
+        self.show_mode(default_mode)
 
     def show_mode(self, mode):
         self.mode = mode
-        self.stack.setCurrentIndex(0 if mode == "references" else 1)
+        self.stack.setCurrentIndex(self._modes.index(mode))
         for name, button in self.buttons.items():
             button.setChecked(name == mode)
+
+
+class NavigationPanel(_ModeSwitchPanel):
+    """Outline and Bookmarks tabs for the left navigation column."""
+
+    def __init__(self, outline, bookmarks):
+        super().__init__((("outline", "Outline", outline), ("bookmarks", "Bookmarks", bookmarks)), "outline")
+
+
+class DetailsPanel(_ModeSwitchPanel):
+    """References stay on the main paper while Comments follow the active pane."""
+
+    def __init__(self, references, comments):
+        super().__init__((("references", "References", references), ("comments", "Comments", comments)), "references")
 
 
 class SideColumn(QWidget):

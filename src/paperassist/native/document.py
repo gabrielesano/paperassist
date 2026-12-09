@@ -6,8 +6,9 @@ engine.py: coordinates are what the user sees, in PDF points.
 """
 from enum import Enum
 import re
+import time
 
-from .engine import Rect
+from .engine import Rect, _PDF_LOCK
 
 _LINE_NUMBER = re.compile(r"^[0-9]{1,5}$")
 
@@ -166,6 +167,7 @@ class PdfDocument:
         self._undo, self._redo = [], []
         self._saved = {}  # page -> annotation state at the last save, for every page edited since
         self._annotations = {}
+        self._width_coalesce = None
 
     @property
     def pdf(self):
@@ -186,6 +188,7 @@ class PdfDocument:
             self._links.clear()
             self._line_numbers.clear()
             self._annotations.clear()
+            self._width_coalesce = None
 
     def __len__(self):
         return len(self.sizes)
@@ -218,6 +221,17 @@ class PdfDocument:
     def link_at(self, page, x, y):
         return next((link for link in self.links(page) if link.rect.contains(x, y)), None)
 
+    def try_link_at(self, page, x, y):
+        """Non-blocking hover lookup: skip populating uncached links if another thread holds PDFium."""
+        if page not in self._links:
+            if not _PDF_LOCK.acquire(blocking=False):
+                return None
+            try:
+                self._links[page] = self.pdf.links(page)
+            finally:
+                _PDF_LOCK.release()
+        return next((link for link in self._links[page] if link.rect.contains(x, y)), None)
+
     def _line_number_indices(self, page):
         if page not in self._line_numbers:
             self._line_numbers[page] = detect_margin_line_numbers(self.words(page), self.sizes[page][0])
@@ -231,6 +245,46 @@ class PdfDocument:
         ignored = self._line_number_indices(page)
         indices = [i for i in range(len(words)) if i not in ignored] or range(len(words))
         return min(indices, key=lambda i: distance(words[i]), default=None)
+
+    def word_near(self, page, x, y, max_dist_sq=64.0):
+        """Closest word index within max_dist_sq (weighted points^2), or None in blank margins."""
+        def distance(w):
+            return max(w[0] - x, 0, x - w[2]) ** 2 + 4 * max(w[1] - y, 0, y - w[3]) ** 2
+        words = self.words(page)
+        ignored = self._line_number_indices(page)
+        indices = [i for i in range(len(words)) if i not in ignored] or range(len(words))
+        best = min(indices, key=lambda i: distance(words[i]), default=None)
+        return best if best is not None and distance(words[best]) <= max_dist_sq else None
+
+    @staticmethod
+    def _same_visual_band(band, rect):
+        across_y = min(band.y1, rect.y1) - max(band.y0, rect.y0)
+        across_x = min(band.x1, rect.x1) - max(band.x0, rect.x0)
+        # A gap wider than two line heights is a column gutter, not a word space.
+        gap_x = max(rect.x0 - band.x1, band.x0 - rect.x1)
+        gap_y = max(rect.y0 - band.y1, band.y0 - rect.y1)
+        horizontal = across_y > 0.5 * min(band.height, rect.height) and -2 <= gap_x <= 2 * max(band.height, rect.height)
+        vertical = across_x > 0.5 * min(band.width, rect.width) and -2 <= gap_y <= 2 * max(band.width, rect.width)
+        return horizontal or vertical
+
+    def line_word_range(self, page, word_index) -> tuple[int, int]:
+        """(first_idx, last_idx) of the visual line band containing word_index."""
+        words = self.words(page)
+        ignored = self._line_number_indices(page)
+        bands = []
+        for idx, w in enumerate(words):
+            if idx in ignored:
+                continue
+            rect = Rect(*w[:4])
+            if bands and bands[-1][0] == w[5] and self._same_visual_band(bands[-1][1], rect):
+                key, band, first_idx, _ = bands[-1]
+                bands[-1] = (key, band.union(rect), first_idx, idx)
+            else:
+                bands.append((w[5], rect, idx, idx))
+        for _, _, first_idx, last_idx in bands:
+            if first_idx <= word_index <= last_idx:
+                return (first_idx, last_idx)
+        return (word_index, word_index)
 
     def selection_lines(self, start, end):
         """[(page, rect, text)], one band per visual line, between two (page, word index) ends.
@@ -264,14 +318,7 @@ class PdfDocument:
             rect = Rect(*w[:4])
             if bands and bands[-1][0] == w[5]:
                 key, band, texts = bands[-1]
-                across_y = min(band.y1, rect.y1) - max(band.y0, rect.y0)
-                across_x = min(band.x1, rect.x1) - max(band.x0, rect.x0)
-                # A gap wider than two line heights is a column gutter, not a word space.
-                gap_x = max(rect.x0 - band.x1, band.x0 - rect.x1)
-                gap_y = max(rect.y0 - band.y1, band.y0 - rect.y1)
-                horizontal = across_y > 0.5 * min(band.height, rect.height) and -2 <= gap_x <= 2 * max(band.height, rect.height)
-                vertical = across_x > 0.5 * min(band.width, rect.width) and -2 <= gap_y <= 2 * max(band.width, rect.width)
-                if horizontal or vertical:
+                if self._same_visual_band(band, rect):
                     bands[-1] = (key, band.union(rect), texts + [w[4]])
                     continue
             bands.append((w[5], rect, [w[4]]))
@@ -315,6 +362,7 @@ class PdfDocument:
             self._saved[page] = self._state(page)
 
     def _change(self, pages, apply):
+        self._width_coalesce = None
         self._remember_saved(pages)
         before = len(self.pdf.data)
         apply()
@@ -349,7 +397,27 @@ class PdfDocument:
             return False
         if width is not None and item['subtype'] != 'ink':
             return False
+        if color is None and width is not None and self._undo and not self._redo and self._width_coalesce is not None:
+            prev_page, prev_index, orig_width, prev_ts = self._width_coalesce
+            if (prev_page, prev_index) == (page, index) and (time.monotonic() - prev_ts) <= 0.8:
+                # Re-apply from the pre-burst prefix so rapid thickness ticks stay one undo step and one trailer.
+                before = self._undo[-1][0]
+                if width == orig_width:
+                    self.pdf._replace(self.pdf.data[:before])
+                    self._undo.pop()
+                    self._changed([page])
+                    self._width_coalesce = None
+                    return True
+                from . import annotations
+                self.pdf._replace(annotations.apply(self.pdf.data[:before], 'update', page, index=index, width=width))
+                self._undo[-1] = (before, len(self.pdf.data), [page])
+                self._changed([page])
+                self._width_coalesce = (page, index, orig_width, time.monotonic())
+                return True
+        orig_width = item['width']
         self._change([page], lambda: self.pdf.update_annotation(page, index, color, width))
+        if color is None and width is not None:
+            self._width_coalesce = (page, index, orig_width, time.monotonic())
         return True
 
     def transform_annotation(self, page, index, rect):
@@ -372,6 +440,7 @@ class PdfDocument:
     def _step(self, source, target, revision):
         if not source:
             return []
+        self._width_coalesce = None
         entry = source[-1]
         self._remember_saved(entry[2])
         self.pdf.restore_annotations(self.pdf.data[:entry[revision]], entry[2])
@@ -390,6 +459,7 @@ class PdfDocument:
             self.state, self.error = SaveState.FAILED, str(error) or type(error).__name__
             return False
         self._saved.clear()
+        self._width_coalesce = None
         self.state, self.error = SaveState.SAVED, ""
         return True
 
@@ -408,6 +478,7 @@ class PdfDocument:
         self._words.clear()
         self._links.clear()
         self._line_numbers.clear()
+        self._width_coalesce = None
 
     def close(self):
         if self._pdf is not None:

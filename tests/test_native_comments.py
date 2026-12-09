@@ -358,6 +358,96 @@ class CommentsTests(QtTestCase):
         md = format_notes_markdown("Paper", [{"page": 3, "quote": "a\nb", "text": "body"}], "Author, 2024")
         self.assertEqual(md, "# Paper\n\n*Author, 2024*\n\n## Page 3\n\n> a\n> b\n\nbody\n")
 
+    def test_update_text_preserves_fields_order_and_pdf_bytes(self):
+        note = {**self.notes[0], "selection": "legacy selection", "future": {"tag": "keep"}}
+        second = {"page": 2, "text": "second"}
+        self.library.save_notes(self.document["id"], [note, second])
+        self.model.reload()
+
+        self.assertTrue(self.model.update(note, text="Updated body"))
+        saved = self.library.get_notes(self.document["id"])
+        self.assertEqual(saved[0], {**note, "text": "Updated body"})
+        self.assertEqual(saved[1], second)
+        self.assertIsNone(self.model.deleted)
+        self.assertEqual(self.library.get_document(self.document["id"])["revision"], 0)
+        self.assertEqual(self.library.get_path(self.document["id"]).read_bytes(), self.data)
+
+    def test_edit_note_preserves_anchor_and_tracks_dirty_state(self):
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QMainWindow
+        from paperassist.native.comments import CommentsController
+
+        class Pane(QObject):
+            released = Signal()
+
+            def __init__(self, view):
+                super().__init__()
+                self.view, self.key = view, "doc-edit"
+
+        note = {**self.notes[0], "future": {"nested": [1, 2]}}
+        self.library.save_notes(self.document["id"], [note])
+
+        host = QMainWindow()
+        self.addCleanup(host.deleteLater)
+        host.workspace = SimpleNamespace(library=self.library)
+        host.highlight_action = SimpleNamespace(checked=True, setChecked=lambda v: setattr(host.highlight_action, "checked", v))
+        host.set_columns = lambda **_kw: None
+        host.detail_switch = SimpleNamespace(show_mode=lambda _m: None)
+        pane = Pane(self.make_view())
+        host.pane = lambda: pane
+
+        controller = CommentsController(host)
+        self.addCleanup(controller.panel.deleteLater)
+        controller.bind(pane)
+        self.addCleanup(lambda: pane.released.emit())
+
+        saved_note = pane.view.notes_model.notes[0]
+        controller.edit_note(saved_note)
+        self.assertEqual(controller.panel.head.text(), f"Edit comment · Page {saved_note['page']}")
+        self.assertEqual(controller.panel.text.toPlainText(), saved_note["text"])
+        self.assertEqual(controller.panel.text.textCursor().position(), len(saved_note["text"]))
+        self.assertFalse(host.highlight_action.checked)
+        self.assertFalse(controller.has_draft(pane))
+
+        # Selecting text while editing must not replace the saved anchor or quote.
+        pane.view.selection_lines = [(0, Rect(10, 10, 80, 22), "Different selection")]
+        controller._selection(pane.view)
+        self.assertEqual(pane.view.comment_draft["anchor"], saved_note["anchor"])
+        self.assertEqual(pane.view.comment_draft["quote"], saved_note["quote"])
+
+        # Modifying text marks the edit draft dirty; discarding clears it without saving.
+        controller.panel.text.setPlainText("Temporary edit")
+        self.assertTrue(controller.has_draft(pane))
+        controller.discard_draft(pane)
+        self.assertFalse(controller.has_draft(pane))
+        self.assertEqual(self.library.get_notes(self.document["id"])[0]["text"], saved_note["text"])
+
+        # Saving whitespace-only text is refused; saving modified text updates in place.
+        controller.edit_note(saved_note)
+        controller.panel.text.setPlainText("   ")
+        self.assertFalse(controller.save_draft(pane))
+        controller.panel.text.setPlainText("  Revised comment body  ")
+        self.assertTrue(controller.has_draft(pane))
+        self.assertTrue(controller.save_draft(pane))
+        self.assertFalse(controller.has_draft(pane))
+        self.assertIsNone(pane.view.comment_draft)
+
+        updated = self.library.get_notes(self.document["id"])[0]
+        self.assertEqual(updated["text"], "Revised comment body")
+        self.assertEqual(updated["anchor"], saved_note["anchor"])
+        self.assertEqual(updated["quote"], saved_note["quote"])
+        self.assertEqual(updated["future"], {"nested": [1, 2]})
+        self.assertEqual(self.library.get_document(self.document["id"])["revision"], 0)
+
+        # Triggering "Edit comment" from PdfView's context menu opens the note in the composer.
+        pane.view.select_comment(pane.view.notes_model.notes[0])
+        menu = pane.view._build_context_menu()
+        edit_action = next(action for action in menu.actions() if action.text() == "Edit comment")
+        edit_action.trigger()
+        self.assertEqual(controller.panel.head.text(), f"Edit comment · Page {updated['page']}")
+        self.assertEqual(controller.panel.text.toPlainText(), "Revised comment body")
+        controller.discard_draft(pane)
+
 
 if __name__ == "__main__":
     unittest.main()

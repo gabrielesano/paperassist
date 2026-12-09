@@ -1,10 +1,11 @@
 """The outline column: bookmarks of the main paper via PDFium, or a page list when it has none."""
 from contextlib import closing
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
 
 from .engine import Pdf
+from .positions import current_page
 
 
 def read_outline(source):
@@ -23,6 +24,8 @@ class OutlinePanel(QTreeWidget):
 
     def __init__(self):
         super().__init__()
+        self._items = []
+        self._is_page_list = False
         self.setHeaderHidden(True)
         self.setIndentation(14)
         self.setAnimated(False)
@@ -31,6 +34,8 @@ class OutlinePanel(QTreeWidget):
 
     def show_outline(self, entries, page_count):
         self.clear()
+        self._is_page_list = not entries
+        self._items = []
         if not entries:
             entries = [(f"Page {number + 1}", 0, number, 0.0) for number in range(page_count)]
         parents = []
@@ -40,7 +45,26 @@ class OutlinePanel(QTreeWidget):
             item.setData(0, Qt.UserRole, (page, y))
             item.setToolTip(0, title)
             parents.append(item)
+            self._items.append(((page, float(y)), item))
         self.expandAll()
+
+    def sync_position(self, view):
+        if view is None or not self._items or not len(view.doc):
+            return
+        if self._is_page_list:
+            pos = (current_page(view), float("inf"))
+        else:
+            probe = view._scroll_top() + min(64, max(24, view.viewport().height() // 6))
+            page, _, y_pt = view.pages.to_page(0, probe)
+            pos = (page, max(0.0, y_pt))
+        current = self._items[0][1]
+        for anchor, item in self._items:
+            if anchor <= pos:
+                current = item
+        if current is not self.currentItem():
+            with QSignalBlocker(self):
+                self.setCurrentItem(current)
+            self.scrollToItem(current)
 
     def _clicked(self, item):
         self.navigate.emit(*item.data(0, Qt.UserRole))

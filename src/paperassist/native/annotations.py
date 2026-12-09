@@ -222,14 +222,3 @@ def restore(data, previous, pages):
         writer.pages[page][NameObject('/Annots')] = ArrayObject(
             item.clone(writer, force_duplicate=True) for item in array)
     return _serialize(writer)
-
-
-def without_highlights(data):
-    """A render-only revision; the editable document and source file stay untouched."""
-    writer = incremental_writer(data)
-    for page in writer.pages:
-        if '/Annots' in page:
-            page[NameObject('/Annots')] = ArrayObject(
-                ref for ref in page['/Annots'] if ref.get_object().get('/Subtype') != '/Highlight'
-                and ref.get_object().get('/IT') != '/InkHighlight')
-    return _serialize(writer)

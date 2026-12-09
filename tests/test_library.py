@@ -827,3 +827,107 @@ class FtsAndProjectionTests(unittest.TestCase):
         self.assertEqual(total, 3)
         self.assertEqual(review_ids, [c['id']])
         self.assertEqual(self.library.document_ids(), [a['id'], b['id'], c['id']])
+
+    def test_list_resolution_documents_omits_heavy_blobs_and_matches_legacy_manual_fields(self):
+        verified = self.library.import_stream(io.BytesIO(pdf()), 'verified.pdf')
+        self.library.apply_verified(verified['id'], {
+            'provider': 'crossref', 'title': 'Verified Paper', 'authors': 'Ada Lovelace',
+            'year': 2021, 'doi': '10.1234/ver', 'first_author': 'Lovelace',
+        })
+        manual_doc = self.library.import_stream(io.BytesIO(pdf() + b'\n% manual\n'), 'manual.pdf')
+        self.library.update_metadata(manual_doc['id'], {'title': 'Manual Title'})
+
+        legacy_doc = self.library.import_stream(io.BytesIO(pdf() + b'\n% legacy\n'), 'legacy.pdf')
+        legacy_extracted = {
+            'title': 'Extracted Title',
+            'authors': 'Extracted Author',
+            'year': 2018,
+            'candidates': {'doi': ['10.1234/legacy'], 'arxiv': ['2401.00001']},
+            'sources': {'title': 'pdf_info'},
+            'header_text': 'HUGE HEADER TEXT',
+            'ocr': {'status': 'completed', 'header_text': 'HUGE OCR TEXT'},
+            'evidence': {'title_confidence': 99},
+        }
+        with self.library._connect() as db:
+            db.execute(
+                "UPDATE documents SET title = ?, authors = ?, year = ?, metadata_status = 'corrected', extracted = ? WHERE id = ?",
+                ('Typed Legacy Title', 'Extracted Author', 2019, json.dumps(legacy_extracted), legacy_doc['id']),
+            )
+
+        with mock.patch('paperassist.library.json.loads', wraps=json.loads) as loads_spy:
+            projected = self.library.list_resolution_documents()
+            for call in loads_spy.call_args_list:
+                raw = str(call.args[0])
+                self.assertNotIn('HUGE HEADER TEXT', raw)
+                self.assertNotIn('HUGE OCR TEXT', raw)
+                self.assertNotIn('title_confidence', raw)
+
+        by_id = {doc['id']: doc for doc in projected}
+        self.assertEqual(set(by_id), {verified['id'], manual_doc['id'], legacy_doc['id']})
+
+        ver_proj = by_id[verified['id']]
+        self.assertEqual(ver_proj['metadata']['verified']['doi'], '10.1234/ver')
+        self.assertNotIn('manual', ver_proj['metadata'])
+        self.assertEqual(manual_fields(ver_proj), [])
+
+        man_proj = by_id[manual_doc['id']]
+        self.assertEqual(man_proj['metadata']['manual'], ['title'])
+        self.assertEqual(manual_fields(man_proj), ['title'])
+
+        leg_proj = by_id[legacy_doc['id']]
+        leg_full = self.library.get_document(legacy_doc['id'])
+        self.assertNotIn('manual', leg_proj['metadata'])
+        self.assertNotIn('header_text', leg_proj['metadata'])
+        self.assertNotIn('ocr', leg_proj['metadata'])
+        self.assertNotIn('evidence', leg_proj['metadata'])
+        self.assertEqual(leg_proj['metadata']['candidates'], legacy_extracted['candidates'])
+        self.assertEqual(manual_fields(leg_proj), manual_fields(leg_full))
+        self.assertEqual(manual_fields(leg_proj), ['title', 'year'])
+
+
+class ExportPdfTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.library = Library(self.root / 'library')
+        self.addCleanup(self.library.close)
+        self.export_dir = self.root / 'exports'
+        self.export_dir.mkdir()
+        self.payload = pdf()
+
+    def test_default_export_name_and_export_original_and_annotated_revisions(self):
+        doc = self.library.import_stream(io.BytesIO(self.payload), 'My Paper 2022.pdf')
+        self.assertEqual(self.library.default_export_name(doc['id']), 'My_Paper_2022.pdf')
+
+        self.library.apply_verified(doc['id'], {
+            'provider': 'crossref', 'title': 'Nanoflares', 'authors': 'A. F. Rappazzo',
+            'year': 2013, 'doi': '10.1088/0004-637x/771/2/76', 'publication': ['APJ', '771', '76', '2013'],
+            'first_author': 'Rappazzo',
+        })
+        self.assertEqual(self.library.default_export_name(doc['id']), 'Rappazzo_2013_ApJ_771_76.pdf')
+
+        annotated_bytes = self.payload + b'\n% incremental annotation\n'
+        self.library.save_pdf(doc['id'], annotated_bytes, 0)
+
+        out_annotated = self.library.export_pdf(doc['id'], self.export_dir / 'annotated.pdf')
+        self.assertEqual(out_annotated, (self.export_dir / 'annotated.pdf').resolve())
+        self.assertEqual(out_annotated.read_bytes(), annotated_bytes)
+
+        out_original = self.library.export_pdf(doc['id'], self.export_dir / 'original.pdf', annotated=False)
+        self.assertEqual(out_original.read_bytes(), self.payload)
+        self.assertEqual(list(self.export_dir.glob('*.part')), [])
+
+    def test_export_pdf_rejects_targets_inside_library_or_invalid_paths(self):
+        doc = self.library.import_stream(io.BytesIO(self.payload), 'paper.pdf')
+        for bad_target in (
+            self.library.data_dir / 'copy.pdf',
+            self.library.originals / 'copy.pdf',
+            self.library.working / 'copy.pdf',
+            self.library.data_dir,
+        ):
+            with self.subTest(bad_target=bad_target):
+                with self.assertRaisesRegex(ValueError, 'outside the PaperAssist library folder'):
+                    self.library.export_pdf(doc['id'], bad_target)
+        with self.assertRaises(FileNotFoundError):
+            self.library.export_pdf(doc['id'], self.export_dir / 'missing_dir' / 'copy.pdf')

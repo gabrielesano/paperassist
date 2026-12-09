@@ -37,6 +37,15 @@ SOURCE_LABELS = {
 }
 
 
+def _dropped_import_paths(mime_data) -> list[str]:
+    if not (mime_data and mime_data.hasUrls()):
+        return []
+    return [
+        str(p) for url in mime_data.urls()
+        if url.isLocalFile() and ((p := Path(url.toLocalFile())).is_dir() or (p.is_file() and p.suffix.lower() == ".pdf"))
+    ]
+
+
 class MetadataDialog(QDialog):
     """Correct the title, authors, year and DOI of one paper; a rejected value is explained and kept for editing."""
     saved = Signal(dict)  # the document as stored, after the correction
@@ -142,6 +151,7 @@ class LibraryDialog(QDialog):
     def __init__(self, workspace, parent=None):
         super().__init__(parent)
         self.workspace, self.watcher = workspace, None
+        self.setAcceptDrops(True)
         self.resize(960, 600)
         self.setMinimumSize(720, 440)
         column, self.heading = setup_dialog(self, "Library")
@@ -199,6 +209,8 @@ class LibraryDialog(QDialog):
         self.folder_button = QPushButton("Import folder…")
         self.compact_button = QPushButton("Compact revisions…")
         self.compact_button.setToolTip("Remove superseded PDF revisions from working/")
+        self.export_button = QPushButton("Export PDF…")
+        self.export_button.setToolTip("Save a copy of the selected paper (including saved annotations) to a folder")
         self.cancel_button = QPushButton("Cancel import")
         self.progress = QProgressBar()
         self.progress.setFixedWidth(180)
@@ -232,7 +244,8 @@ class LibraryDialog(QDialog):
         status_row.addWidget(self.cancel_button)
 
         buttons = FlowLayout(h_spacing=8)
-        for widget in (self.import_button, self.folder_button, self.compact_button, self.quick_button, self.open_button):
+        for widget in (self.import_button, self.folder_button, self.compact_button, self.export_button,
+                       self.quick_button, self.open_button):
             buttons.addWidget(widget)
 
         metadata_row = FlowLayout(h_spacing=8)
@@ -275,6 +288,7 @@ class LibraryDialog(QDialog):
         self.import_button.clicked.connect(self.import_dialog)
         self.folder_button.clicked.connect(self.import_folder_dialog)
         self.compact_button.clicked.connect(self.compact_revisions)
+        self.export_button.clicked.connect(self.export_selected)
         self.start_button.clicked.connect(lambda: self._confirm_import())
         self.import_open_button.clicked.connect(lambda: self._confirm_import(open_after=True))
         self.refresh_selected.triggered.connect(lambda: self.start_metadata_refresh(self.selected_ids()))
@@ -457,6 +471,7 @@ class LibraryDialog(QDialog):
             button.setEnabled(count == 1 and (button is not self.edit_button or not self.watcher))
         available = not self.watcher and not self.pending
         self.copy_bibtex_button.setEnabled(count > 0 and not self.pending)
+        self.export_button.setEnabled(count == 1 and not self.pending)
         has_superseded = self._superseded["count"] > 0
         self.compact_button.setVisible(has_superseded)
         self.compact_button.setEnabled(available and has_superseded)
@@ -567,6 +582,27 @@ class LibraryDialog(QDialog):
             f"freed {format_size(result['bytes_freed'])}."
         )
 
+    def export_selected(self):
+        ids = self.selected_ids()
+        if len(ids) != 1 or self.pending:
+            return
+        try:
+            default_name = self.workspace.library.default_export_name(ids[0])
+        except KeyError:
+            self.refresh()
+            return
+        chosen, _ = QFileDialog.getSaveFileName(self, "Export PDF", str(Path.home() / default_name), "PDF (*.pdf)")
+        if not chosen:
+            return
+        if Path(chosen).suffix.lower() != ".pdf":
+            chosen = f"{chosen}.pdf"
+        try:
+            dest = self.workspace.library.export_pdf(ids[0], chosen)
+        except (OSError, ValueError, KeyError) as error:
+            self._set_message(f"Could not export PDF: {error}", tone="error")
+            return
+        self._set_message(f"Exported {dest.name}.")
+
     def remove_selected(self):
         ids = self.selected_ids()
         if not ids or self.watcher or self.pending:
@@ -645,6 +681,20 @@ class LibraryDialog(QDialog):
         self._set_message(text, tone="error" if details else "", details=details, details_title="Metadata refresh errors")
 
     # ---- import ---------------------------------------------------------------------------
+    def dragEnterEvent(self, event):
+        if not self.watcher and _dropped_import_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        paths = _dropped_import_paths(event.mimeData()) if not self.watcher else []
+        if paths:
+            self.select_import(paths)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
     def import_dialog(self):
         names, _ = QFileDialog.getOpenFileNames(self, "Import PDFs", "", "PDF (*.pdf)")
         if names:

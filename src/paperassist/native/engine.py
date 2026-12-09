@@ -426,12 +426,6 @@ class Pdf:
             return _search_sidecar_words(number, words, text)
         return hits
 
-    def render_data(self, highlights=True):
-        if highlights:
-            return self.data
-        from .annotations import without_highlights
-        return without_highlights(self.data)
-
     def _edit(self, kind, page, **values):
         from . import annotations
         self._replace(annotations.apply(self.data, kind, page, **values))

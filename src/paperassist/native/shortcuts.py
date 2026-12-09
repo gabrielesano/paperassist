@@ -11,7 +11,7 @@ from typing import Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QTextBrowser
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextBrowser
 
 from .dialogs import setup_dialog
 from .theme import INK, LINE, MUTED
@@ -172,7 +172,8 @@ class Shortcuts(QObject):
         show = not window.outline_column.isVisibleTo(window)
         window.set_columns(outline=show)
         if show:
-            window.outline.setFocus()
+            target = window.outline if window.navigation_switch.mode == "outline" else window.bookmarks.panel
+            target.setFocus()
         else:
             self.focus_document()
 

@@ -4,7 +4,7 @@ import math
 import re
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtGui import QAction, QGuiApplication, QTextCursor
 from PySide6.QtWidgets import QLabel, QPushButton, QScrollArea, QTextEdit, QVBoxLayout, QWidget
 
 from .theme import FlowLayout, set_props
@@ -146,21 +146,27 @@ class NotesModel(QObject):
             self.changed.emit()
         return bool(result)
 
-    def update(self, note, color=None):
+    def update(self, note, color=None, *, text=None):
+        deleting = color is None and text is None
         def change(notes):
             try:
                 index = notes.index(note)
             except ValueError:
                 raise ValueError("Comment changed; refresh and try again.") from None
-            if color is None:
+            if deleting:
                 removed = notes.pop(index)
                 return index, removed
-            notes[index] = {**notes[index], "color": color}
-            return notes[index]
+            updated = dict(notes[index])
+            if color is not None:
+                updated["color"] = color
+            if text is not None:
+                updated["text"] = text
+            notes[index] = updated
+            return updated
         result = self._write(change)
         if result is None:
             return False
-        self.deleted = result if color is None else None
+        self.deleted = result if deleting else None
         self.changed.emit()
         return True
 
@@ -262,7 +268,8 @@ class CommentsPanel(QWidget):
         self.add_box.setVisible(draft is None)
         self.add.setVisible(draft is None)
         if draft is not None:
-            self.head.setText(f"Comment · Page {draft['page']}")
+            editing = "_editing" in draft
+            self.head.setText(f"{'Edit comment' if editing else 'Comment'} · Page {draft['page']}")
             snippet = "All selectable text" if draft.get("all_text") else quote(draft)
             self.quote_preview.setText(snippet or "Page comment. Select PDF text to anchor it to a phrase.")
             if self.text.toPlainText() != draft.get("text", ""):
@@ -310,10 +317,14 @@ class CommentsPanel(QWidget):
             jump = QPushButton(f"Page {note.get('page', '?')}")
             jump.setProperty("link", True)
             jump.clicked.connect(lambda _=False, note=note: view.select_comment(note, scroll=True))
+            edit = QPushButton("Edit comment")
+            edit.setProperty("link", True)
+            edit.clicked.connect(lambda _=False, note=note: getattr(self.controller, "edit_note", lambda _n: None)(note))
             remove = QPushButton("Delete comment")
             remove.setProperty("link", True)
             remove.clicked.connect(lambda _=False, note=note: model.update(note))
             header.addWidget(jump)
+            header.addWidget(edit)
             header.addWidget(remove)
             column.addLayout(header)
             if quote(note):
@@ -361,6 +372,7 @@ class CommentsController(QObject):
         pane.released.connect(self._released)
         pane.view.comment_selection_changed.connect(self._selected)
         pane.view.comment_requested.connect(self.compose)
+        pane.view.comment_edit_requested.connect(self.edit_note)
         pane.view.selection_changed.connect(lambda view=pane.view: self._selection(view))
 
     def _released(self):
@@ -417,8 +429,26 @@ class CommentsController(QObject):
         self.panel.text.setFocus()
         self.draft_changed.emit()
 
+    def edit_note(self, note):
+        pane = self.window.pane()
+        if not pane or pane.view.notes_model is None or not isinstance(note, dict):
+            return
+        view = pane.view
+        view.comment_draft = {**deepcopy(note), "_editing": deepcopy(note)}
+        view.set_tool("comment")
+        view.select_comment(None)
+        if hasattr(self.window, "highlight_action"):
+            self.window.highlight_action.setChecked(False)
+        view.focus_comment(note, scroll=False)
+        self.show_mode("comments")
+        self.panel.text.setFocus()
+        cursor = self.panel.text.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.panel.text.setTextCursor(cursor)
+        self.draft_changed.emit()
+
     def _selection(self, view):
-        if not view.commenting or view.comment_draft is None:
+        if not view.commenting or view.comment_draft is None or "_editing" in view.comment_draft:
             return
         draft = view.comment_draft
         if view.all_selected:
@@ -434,13 +464,31 @@ class CommentsController(QObject):
         self.refresh()
 
     def has_draft(self, pane):
-        return bool(pane.view.comment_draft and pane.view.comment_draft.get("text", "").strip())
+        draft = pane.view.comment_draft
+        if not draft:
+            return False
+        body = draft.get("text", "").strip()
+        if "_editing" in draft:
+            return bool(body and body != str(draft["_editing"].get("text", "")).strip())
+        return bool(body)
 
     def save_draft(self, pane):
         view = pane.view
+        draft = view.comment_draft
+        if draft is not None and "_editing" in draft:
+            body = draft.get("text", "").strip()
+            if not body:
+                return False
+            original = draft["_editing"]
+            if body != str(original.get("text", "")).strip():
+                if not view.notes_model.update(original, text=body):
+                    self.refresh()
+                    return False
+            self.discard_draft(pane)
+            return True
         if not self.has_draft(pane):
             return True
-        note = deepcopy(view.comment_draft)
+        note = deepcopy(draft)
         if note.pop("all_text", False):
             note.update(capture_anchor(view, whole_document=True) or {})
         note["text"] = note["text"].strip()

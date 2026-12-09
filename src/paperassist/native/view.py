@@ -12,13 +12,15 @@ from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QEventLoop
                             Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QContextMenuEvent, QCursor, QDesktopServices, QGuiApplication, QImage,
                          QKeySequence, QPainter, QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QMenu, QScrollBar
+from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QMenu, QScrollBar, QToolTip
 
+from .bookmarks import BookmarksModel
 from .document import SaveState
 from .engine import HIGHLIGHT, Rect
 from .layout import MARGIN, PageCache, PageLayout
 from .platform import trim_heap
 from .positions import current_page
+from .theme import BOOKMARK_BORDER, BOOKMARK_RED, BOOKMARK_RED_HOVER, BOOKMARK_RED_INACTIVE
 
 CACHE_BYTES = 120 * 1024 * 1024  # about five fit-width pages at 1.5x HiDPI
 ZOOM_RANGE = (0.2, 4.0)
@@ -42,7 +44,10 @@ class PdfView(QAbstractScrollArea):
     selection_changed = Signal()
     comment_selection_changed = Signal(object)
     comment_requested = Signal(object)  # 1-based page number at cursor when opened without a text selection
+    comment_edit_requested = Signal(object)
     ocr_requested = Signal(object)  # document_id or None
+    bookmark_manage_requested = Signal()
+    bookmark_rename_requested = Signal(str)
 
     def __init__(self, doc, client):
         super().__init__()
@@ -77,7 +82,11 @@ class PdfView(QAbstractScrollArea):
         self.hits, self.hit = [], -1
         self.search_pending = False
         self._query, self._direction = "", 1
-        self.reading_mark = None
+        self.bookmarks_model = BookmarksModel(None, None, self)
+        self.bookmarks_model.changed.connect(self._bookmarks_changed)
+        self._hovered_bookmark = None
+        self._hovered_bookmark_delete = False
+        self._bookmark_press = None
         self.history = []  # page anchors (page, fraction) for Back
         self._remember_hit = False
         self.internal_link_handler = None  # return True when a citation consumes an internal link
@@ -86,6 +95,7 @@ class PdfView(QAbstractScrollArea):
         self._outline_timer = QTimer(self, singleShot=True, timeout=self.clear_outlines)
         self.first_paint = None
         self._press, self._anchor_word, self._drag = None, None, QPointF()
+        self._multi_click = None
         self._pan = None
         self._space_pan, self._space_panned = False, False
         self._transform = None
@@ -237,20 +247,80 @@ class PdfView(QAbstractScrollArea):
         self._outlines.clear()
         self.viewport().update()
 
-    def set_reading_mark(self):
-        page, offset = self.reading_position()
-        horizontal = self.horizontalScrollBar()
-        self.reading_mark = page, offset, horizontal.value() / max(1, horizontal.maximum())
-        self.message.emit(f"Reading mark set on page {page + 1}.")
+    @property
+    def reading_mark(self):
+        active = self.bookmarks_model.active()
+        return (active["page"] - 1, active["offset"], active.get("left", 0.0)) if active else None
+
+    def set_bookmarks_model(self, model):
+        if self.bookmarks_model is not None:
+            try:
+                self.bookmarks_model.changed.disconnect(self._bookmarks_changed)
+            except RuntimeError:
+                pass
+        self.bookmarks_model = model
+        model.changed.connect(self._bookmarks_changed)
+        self._bookmarks_changed()
+
+    def _bookmarks_changed(self):
+        if self._hovered_bookmark and not self.bookmarks_model.find(self._hovered_bookmark):
+            self._hovered_bookmark = None
+            self._hovered_bookmark_delete = False
+        self.viewport().update()
+
+    def set_reading_mark(self, page=None, offset=None, left=None, label=""):
+        if len(self.doc) == 0:
+            return None
+        if page is None or offset is None:
+            page, offset = self.reading_position()
+        if left is None:
+            horizontal = self.horizontalScrollBar()
+            left = horizontal.value() / max(1, horizontal.maximum())
+        entry, created = self.bookmarks_model.add(page + 1, offset, left, label=label)
+        if entry is not None:
+            verb = "set" if created else "updated"
+            self.message.emit(f"Reading mark {verb} on page {entry['page']}.")
+            self.viewport().update()
+        return entry
 
     def return_to_mark(self):
-        if self.reading_mark is not None:
-            page, offset, left = self.reading_mark
-            self.restore_position(page, offset)
-            bar = self.horizontalScrollBar()
-            bar.setValue(round(left * bar.maximum()))
-        else:
+        model = self.bookmarks_model
+        target = model.active()
+        if target is None:
             self.message.emit("Set a reading mark in this pane first.")
+            return
+        if len(model.bookmarks) > 1 and len(self.doc):
+            cur_page, cur_offset = self.reading_position()
+            if cur_page == target["page"] - 1 and abs(cur_offset - target["offset"]) < 0.03:
+                target = model.next_after(target["id"])
+        self.jump_to_bookmark(target["id"], remember=False)
+        if len(model.bookmarks) > 1:
+            idx = next((i + 1 for i, b in enumerate(model.bookmarks) if b["id"] == target["id"]), 1)
+            label = f": {target['label']}" if target.get("label") else ""
+            self.message.emit(f"Bookmark {idx}/{len(model.bookmarks)}{label} (page {target['page']}).")
+
+    def jump_to_bookmark(self, bookmark_id, *, remember=False):
+        bookmark = self.bookmarks_model.find(bookmark_id)
+        if bookmark is None or not 1 <= bookmark["page"] <= len(self.doc):
+            return False
+        bar = self.verticalScrollBar()
+        before, here = bar.value(), self.pages.anchor(bar.value())
+        self.bookmarks_model.active_id = bookmark["id"]
+        self.restore_position(bookmark["page"] - 1, bookmark["offset"])
+        hbar = self.horizontalScrollBar()
+        hbar.setValue(round(bookmark.get("left", 0.0) * hbar.maximum()))
+        if remember and bar.value() != before and (not self.history or self.history[-1] != here):
+            self.history.append(here)
+        self.bookmarks_model.changed.emit()
+        self.viewport().update()
+        return True
+
+    def delete_bookmark(self, bookmark_id):
+        removed = self.bookmarks_model.remove(bookmark_id)
+        if removed is not None:
+            self.message.emit(f"Bookmark removed (page {removed['page']}).")
+            return True
+        return False
 
     def reading_position(self):
         page = current_page(self)
@@ -268,6 +338,9 @@ class PdfView(QAbstractScrollArea):
 
     # ---- rendering ------------------------------------------------------------------
     def _after_move(self):
+        if self._hovered_bookmark is not None:
+            local = self.viewport().mapFromGlobal(QCursor.pos())
+            self._update_bookmark_hover(QPointF(local) if self.viewport().rect().contains(local) else None)
         self.viewport().update()
         self._want()
         self.moved.emit()
@@ -278,8 +351,17 @@ class PdfView(QAbstractScrollArea):
         if not visible:
             return {}
         area = sum(self.doc.sizes[p][0] * self.doc.sizes[p][1] for p in visible)
+        # Budget a single visible page alongside its largest neighbor so crossing a page
+        # boundary at high zoom / HiDPI keeps the same scale and avoids re-rendering it.
+        if len(visible) == 1 and len(self.doc.sizes) > 1:
+            p = visible[0]
+            neighbor = max((self.doc.sizes[q][0] * self.doc.sizes[q][1]
+                            for q in (p - 1, p + 1) if 0 <= q < len(self.doc.sizes)), default=0)
+            scale_area = area + neighbor
+        else:
+            scale_area = area
         # Leave room for PDFium's pixel rounding. Multiple visible pages share one scale.
-        scale = min(self._scale(), math.sqrt(self.cache.budget / (4 * area)) * 0.99)
+        scale = min(self._scale(), math.sqrt(self.cache.budget / (4 * scale_area)) * 0.99)
         scale = math.floor(scale * 1000) / 1000
         plan = {page: scale for page in visible}
         used = sum(math.ceil(self.doc.sizes[p][0] * scale) * math.ceil(self.doc.sizes[p][1] * scale) * 4
@@ -373,6 +455,7 @@ class PdfView(QAbstractScrollArea):
         super().hideEvent(event)
         self._glide.stop()
         self._space_pan, self._space_panned, self._pan = False, False, None
+        self._hovered_bookmark, self._hovered_bookmark_delete, self._bookmark_press = None, False, None
         self._update_cursor()
         self._visible_selection.clear()
         self.cache.clear()  # a hidden tab must not keep ~100 MB of pages
@@ -566,6 +649,114 @@ class PdfView(QAbstractScrollArea):
             for page, rect in self._outlines:
                 if page in visible_set:
                     painter.drawRect(self._band(page, rect))
+        if bookmark_items := self._bookmark_geometries(visible):
+            active = self.bookmarks_model.active()
+            active_id = active["id"] if active else None
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            for item in bookmark_items:
+                bm = item["bookmark"]
+                r = item["rect"]
+                hovered = bm["id"] == self._hovered_bookmark
+                path = QPainterPath(r.topRight())
+                path.lineTo(r.topLeft())
+                path.lineTo(r.left() + 5.0, r.center().y())
+                path.lineTo(r.bottomLeft())
+                path.lineTo(r.bottomRight())
+                path.closeSubpath()
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(39, 59, 57, 45))
+                painter.drawPath(path.translated(0.0, 1.5))
+                fill = (
+                    BOOKMARK_RED_HOVER if hovered
+                    else BOOKMARK_RED if bm["id"] == active_id
+                    else BOOKMARK_RED_INACTIVE
+                )
+                painter.setPen(QPen(QColor(BOOKMARK_BORDER), 1.0))
+                painter.setBrush(QColor(fill))
+                painter.drawPath(path)
+                if hovered:
+                    dr = item["delete_rect"]
+                    center = dr.center()
+                    if self._hovered_bookmark_delete:
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QColor(0, 0, 0, 55))
+                        painter.drawEllipse(center, 6.0, 6.0)
+                    painter.setPen(QPen(Qt.white, 1.6, Qt.SolidLine, Qt.RoundCap))
+                    painter.drawLine(QPointF(center.x() - 3.0, center.y() - 3.0),
+                                     QPointF(center.x() + 3.0, center.y() + 3.0))
+                    painter.drawLine(QPointF(center.x() + 3.0, center.y() - 3.0),
+                                     QPointF(center.x() - 3.0, center.y() + 3.0))
+            painter.restore()
+
+    def _bookmark_geometries(self, visible=None):
+        if not len(self.doc) or not self.bookmarks_model.bookmarks:
+            return []
+        visible = self.visible_pages() if visible is None else visible
+        if not visible:
+            return []
+        by_page = {}
+        for bookmark in self.bookmarks_model.bookmarks:
+            page_idx = bookmark["page"] - 1
+            if 0 <= page_idx < len(self.doc):
+                by_page.setdefault(page_idx, []).append(bookmark)
+        off = self._offset()
+        view_right = self.viewport().width() - 2.0
+        items = []
+        for page in visible:
+            page_bookmarks = by_page.get(page)
+            if not page_bookmarks:
+                continue
+            px, py, pw, ph = self.pages.rect(page)
+            page_top = py + off.y()
+            page_right = px + pw + off.x()
+            page_bottom = page_top + ph
+            right_edge = min(page_right + 8.0, view_right)
+            min_y = page_top + 4.0
+            for bookmark in sorted(page_bookmarks, key=lambda b: b["offset"]):
+                hovered = bookmark["id"] == self._hovered_bookmark
+                w = 38.0 if hovered else 22.0
+                h = 18.0 if hovered else 15.0
+                frac = max(0.0, min(1.0, bookmark["offset"]))
+                y = max(min_y, min(page_bottom - h - 4.0, page_top + frac * max(0.0, ph - h)))
+                min_y = y + h + 2.0
+                rect = QRectF(right_edge - w, y, w, h)
+                delete_rect = QRectF(right_edge - 17.0, y, 17.0, h) if hovered else QRectF()
+                items.append({"bookmark": bookmark, "rect": rect, "delete_rect": delete_rect})
+        return items
+
+    def bookmark_at(self, pos):
+        for item in self._bookmark_geometries():
+            if item["rect"].contains(pos):
+                return item["bookmark"], bool(item["delete_rect"] and item["delete_rect"].contains(pos))
+        return None, False
+
+    def _update_bookmark_hover(self, pos):
+        if pos is None:
+            hovered, on_delete = None, False
+        else:
+            bm, on_delete = self.bookmark_at(pos)
+            hovered = bm["id"] if bm else None
+        if hovered != self._hovered_bookmark or on_delete != self._hovered_bookmark_delete:
+            self._hovered_bookmark = hovered
+            self._hovered_bookmark_delete = on_delete
+            self.viewport().update()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Leave:
+            self._update_bookmark_hover(None)
+        elif event.type() == QEvent.ToolTip:
+            bm, on_delete = self.bookmark_at(QPointF(event.pos()))
+            if bm is not None:
+                if on_delete:
+                    tip = f"Delete bookmark (page {bm['page']})"
+                elif bm.get("label"):
+                    tip = f"Bookmark: {bm['label']} (page {bm['page']}) — click to jump, × to delete"
+                else:
+                    tip = f"Reading mark (page {bm['page']}) — click to jump, × to delete"
+                QToolTip.showText(event.globalPos(), tip, self.viewport())
+                return True
+        return super().viewportEvent(event)
 
     # ---- mouse: pan, selection, links, highlight --------------------------------------
     def _locate(self, pos):
@@ -584,8 +775,11 @@ class PdfView(QAbstractScrollArea):
             if self.viewport().rect().contains(local):
                 pos = QPointF(local)
         if pos is not None and len(self.doc):
+            if self.bookmark_at(pos)[0] is not None:
+                self.viewport().setCursor(Qt.PointingHandCursor)
+                return
             page, x, y = self._locate(pos)
-            if self.doc.link_at(page, x, y):
+            if self.doc.try_link_at(page, x, y):
                 self.viewport().setCursor(Qt.PointingHandCursor)
                 return
         self.viewport().setCursor(Qt.OpenHandCursor if self.panning else Qt.IBeamCursor)
@@ -610,7 +804,29 @@ class PdfView(QAbstractScrollArea):
             return
         if event.button() != Qt.LeftButton:
             return
+        bm, on_delete = self.bookmark_at(event.position())
+        if bm is not None:
+            self._bookmark_press = (bm["id"], on_delete)
+            return
         page, x, y = self._locate(event.position())
+        if self._multi_click is not None:
+            ts, prev_page, prev_word = self._multi_click
+            self._multi_click = None
+            if ((time.monotonic() - ts) <= QApplication.doubleClickInterval() / 1000.0
+                    and page == prev_page
+                    and not (self.drawing or (self.highlighting and not self.doc.words(page)))):
+                first_idx, last_idx = self.doc.line_word_range(page, prev_word)
+                near = self.doc.word_near(page, x, y)
+                if near is not None and first_idx <= near <= last_idx:
+                    self.select_annotation(None)
+                    self.select_comment(None)
+                    self._clear_selection()
+                    self._anchor_word = (page, first_idx)
+                    self.selection = ((page, first_idx), (page, last_idx))
+                    self.selection_lines = self.doc.selection_lines(*self.selection)
+                    self._press = {"link": None, "moved": True, "annotation": None, "page": page, "comment": None}
+                    self.viewport().update()
+                    return
         if self.selected_annotation and not (self.highlighting or self.drawing or self.commenting or self.read_only):
             selected_page, index = self.selected_annotation
             item = next((a for a in self.doc.annotations(selected_page) if a['index'] == index), None)
@@ -640,6 +856,30 @@ class PdfView(QAbstractScrollArea):
             return
         self._clear_selection()
         self._anchor_word = None if word is None else (page, word)
+        self.viewport().update()
+
+    def mouseDoubleClickEvent(self, event):
+        self.setFocus()
+        self.activated.emit()
+        if (event.button() != Qt.LeftButton or self._pan or self._transform or self._stroke
+                or self._space_pan or self.panning or self.drawing or len(self.doc) == 0):
+            return
+        if self.bookmark_at(event.position())[0] is not None:
+            return
+        page, x, y = self._locate(event.position())
+        if (self.highlighting and not self.doc.words(page)) or self.doc.link_at(page, x, y) is not None:
+            return
+        word = self.doc.word_near(page, x, y)
+        if word is None:
+            return
+        self.select_annotation(None)
+        self.select_comment(None)
+        self._clear_selection()
+        self._anchor_word = (page, word)
+        self.selection = ((page, word), (page, word))
+        self.selection_lines = self.doc.selection_lines(*self.selection)
+        self._multi_click = (time.monotonic(), page, word)
+        self._press = {"link": None, "moved": True, "annotation": None, "page": page, "comment": None}
         self.viewport().update()
 
     def _extend_selection(self, pos):
@@ -689,7 +929,11 @@ class PdfView(QAbstractScrollArea):
                 self._stroke.append((x, y))
                 self.viewport().update()
             return
+        if self._bookmark_press is not None:
+            self._update_bookmark_hover(event.position())
+            return
         if self._press is None:
+            self._update_bookmark_hover(event.position())
             self._update_cursor(event.position())
             return
         self.select_annotation(None)
@@ -716,6 +960,18 @@ class PdfView(QAbstractScrollArea):
         if self._stroke:
             self._finish_stroke()
             return
+        if self._bookmark_press is not None:
+            bid, pressed_delete = self._bookmark_press
+            self._bookmark_press = None
+            bm, on_delete = self.bookmark_at(event.position())
+            if bm is not None and bm["id"] == bid:
+                if pressed_delete and on_delete:
+                    self.delete_bookmark(bid)
+                else:
+                    self.jump_to_bookmark(bid, remember=False)
+            self._update_bookmark_hover(event.position())
+            self._update_cursor(event.position())
+            return
         press, self._press = self._press, None
         self._autoscroll.stop()
         if press is None:
@@ -739,8 +995,16 @@ class PdfView(QAbstractScrollArea):
         self.setFocus()
         self.activated.emit()
         page = None
+        offset = None
         if event.reason() == QContextMenuEvent.Mouse and len(self.doc):
+            bm, _ = self.bookmark_at(QPointF(event.pos()))
+            if bm is not None:
+                menu = self._build_bookmark_context_menu(bm)
+                menu.popup(event.globalPos())
+                return
             page, x, y = self._locate(event.pos())
+            page_height = self.doc.sizes[page][1]
+            offset = y / page_height if page_height else 0.0
             if not (self.all_selected or self.selection_lines):
                 comment = self.comment_at(page, x, y) if not self.highlighting and not self.drawing else None
                 picked = self.doc.annotation_at(page, x, y, 4 / self.zoom, self.highlights_visible) if not self.highlighting else None
@@ -748,7 +1012,7 @@ class PdfView(QAbstractScrollArea):
                     self.select_comment(comment)
                 elif picked:
                     self.select_annotation((page, picked["index"]))
-        menu = self._build_context_menu(page)
+        menu = self._build_context_menu(page, offset=offset)
         if event.reason() == QContextMenuEvent.Keyboard:
             first = next((action for action in menu.actions() if action.isEnabled() and not action.isSeparator()), None)
             if first is not None:
@@ -756,7 +1020,23 @@ class PdfView(QAbstractScrollArea):
         # popup() uses the main event loop instead of blocking tests inside exec().
         menu.popup(event.globalPos())
 
-    def _build_context_menu(self, page=None):
+    def _build_bookmark_context_menu(self, bookmark):
+        menu = self._context_menu
+        menu.clear()
+        bid = bookmark["id"]
+        title = bookmark["label"] or f"Page {bookmark['page']}"
+        goto_action = menu.addAction(f"Go to bookmark ({title})")
+        goto_action.triggered.connect(lambda _=False, bid=bid: self.jump_to_bookmark(bid, remember=False))
+        rename_action = menu.addAction("Rename bookmark…")
+        rename_action.triggered.connect(lambda _=False, bid=bid: self.bookmark_rename_requested.emit(bid))
+        delete_action = menu.addAction("Delete bookmark")
+        delete_action.triggered.connect(lambda _=False, bid=bid: self.delete_bookmark(bid))
+        menu.addSeparator()
+        manage_action = menu.addAction("Manage bookmarks…")
+        manage_action.triggered.connect(self.bookmark_manage_requested.emit)
+        return menu
+
+    def _build_context_menu(self, page=None, offset=None):
         menu = self._context_menu
         menu.clear()
         has_selection = self.all_selected or bool(self.selection_lines)
@@ -788,14 +1068,32 @@ class PdfView(QAbstractScrollArea):
         select_all_action.triggered.connect(self.select_all)
 
         menu.addSeparator()
-        menu.addAction("Set reading mark", self.set_reading_mark)
+        if page is not None and offset is not None:
+            horizontal = self.horizontalScrollBar()
+            left = horizontal.value() / max(1, horizontal.maximum())
+            set_mark = menu.addAction("Set reading mark")
+            set_mark.triggered.connect(
+                lambda _=False, p=page, off=offset, l=left: self.set_reading_mark(p, off, l)
+            )
+        else:
+            menu.addAction("Set reading mark", self.set_reading_mark)
+        active_mark = self.bookmarks_model.active()
         jump = menu.addAction("Return to reading mark", self.return_to_mark)
-        jump.setEnabled(self.reading_mark is not None)
-        if self.reading_mark is not None:
-            jump.setText(f"Return to reading mark (page {self.reading_mark[0] + 1})")
+        jump.setEnabled(active_mark is not None)
+        if active_mark is not None:
+            label = f": {active_mark['label']}" if active_mark.get("label") else ""
+            jump.setText(f"Return to reading mark{label} (page {active_mark['page']})")
+        manage = menu.addAction("Manage bookmarks…")
+        manage.setEnabled(len(self.doc) > 0)
+        manage.triggered.connect(self.bookmark_manage_requested.emit)
 
         if self.selected_comment is not None:
             menu.addSeparator()
+            edit_comment = menu.addAction("Edit comment")
+            edit_comment.setEnabled(self.notes_model is not None)
+            edit_comment.triggered.connect(
+                lambda _=False, note=self.selected_comment: self.comment_edit_requested.emit(note)
+            )
             delete_comment = menu.addAction("Delete comment")
             delete_comment.setEnabled(self.notes_model is not None)
             delete_comment.triggered.connect(self.delete_annotation)

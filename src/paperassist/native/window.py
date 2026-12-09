@@ -1,4 +1,6 @@
 """Main window: one paper per tab, save state everywhere, and the Save/Discard/Cancel rules."""
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
@@ -12,18 +14,19 @@ from .about import AboutDialog
 from .acquisition import AcquisitionController
 from .annotation_bar import AnnotationBar
 from .app_menu import BrandButton
+from .bookmarks import BookmarksController
 from .comments import CommentsController
 from .document import SaveState
 from .jobs import JobWatcher
 from .library_dialog import LibraryDialog
-from .outline import OutlinePanel
+from .outline import OutlinePanel, read_outline
 from .pane import Pane
 from .positions import PositionKeeper, current_page
 from .preferences_dialog import PreferencesDialog
 from .references_panel import ReferencesPanel
 from .rules import CANCEL, DISCARD, SAVE, apply_decisions, collect_decisions, locked_by_other
 from .shortcuts import Shortcuts
-from .sidebar import DetailsPanel, SideColumn
+from .sidebar import DetailsPanel, NavigationPanel, SideColumn
 from .source import FileSource, LibrarySource
 from .tab import DocTab
 from .theme import INK, MUTED, icon, install_window_outline, serif_heading_font, set_props, style_resize_grip
@@ -31,6 +34,16 @@ from .toolbar import PageField, install_overflow, reserve_zoom_width, step_page
 
 MARKERS = {SaveState.UNSAVED: " ●", SaveState.SAVING: " …", SaveState.FAILED: " !"}
 WORST_FIRST = [SaveState.FAILED, SaveState.SAVING, SaveState.UNSAVED, SaveState.SAVED]
+
+
+def _dropped_pdf_files(mime_data) -> list[str]:
+    if not mime_data or not mime_data.hasUrls():
+        return []
+    return [
+        str(path)
+        for url in mime_data.urls()
+        if url.isLocalFile() and (path := Path(url.toLocalFile())).is_file() and path.suffix.lower() == ".pdf"
+    ]
 
 
 class RenameEdit(QLineEdit):
@@ -128,6 +141,7 @@ class MainWindow(QMainWindow):
         self.side_by_side = saved.get("quick_view_layout") == "side"
         self.resize(1400, 900)
         self.setMinimumSize(800, 600)
+        self.setAcceptDrops(True)
         self.setContentsMargins(1, 1, 1, 1)  # Keep the window border clear of the toolbars and status bar.
         install_window_outline(self)
         self.tabs = QTabWidget(tabsClosable=False, movable=True, documentMode=True)
@@ -204,6 +218,7 @@ class MainWindow(QMainWindow):
         for text, keys, slot in (
             ("Set reading mark", ["Ctrl+Shift+J"], lambda: self._on_pane(lambda p: p.view.set_reading_mark())),
             ("Return to reading mark", ["Ctrl+J"], lambda: self._on_pane(lambda p: p.view.return_to_mark())),
+            ("Bookmarks", ["Ctrl+Shift+B"], self.bookmarks.show_bookmarks),
             ("Back", ["Alt+Left"], lambda: self._on_pane(lambda p: p.view.go_back())),
             ("Quick view", ["Ctrl+E"], self.quick_dialog),
             ("Close tab", ["Ctrl+W"], lambda: self.close_tab(self.tabs.currentIndex())),
@@ -235,6 +250,8 @@ class MainWindow(QMainWindow):
     def _build_columns(self, saved):
         self.outline = OutlinePanel()
         self.outline.navigate.connect(lambda page, y: self.tab() and self.tab().main.view.goto(page, y, remember=True))
+        self.bookmarks = BookmarksController(self)
+        self.navigation_switch = NavigationPanel(self.outline, self.bookmarks.panel)
         self.details = ReferencesPanel(self.workspace)
         self.details.ocr_requested.connect(self.start_ocr)
         self.details.open_requested.connect(self.open_library_document_in_quick_view)
@@ -246,7 +263,7 @@ class MainWindow(QMainWindow):
         self.acquisition.open_requested.connect(self.open_library_document_in_quick_view)
         self.acquisition.preferences_requested.connect(self.show_preferences)
         self.details.reveal_requested.connect(lambda: self.comments.show_mode("references"))
-        self.outline_column = SideColumn("Outline", self.outline)
+        self.outline_column = SideColumn("Outline", self.navigation_switch, header_widget=self.navigation_switch.tab_bar)
         self.details_column = SideColumn("References / Comments", self.detail_switch, header_widget=self.detail_switch.tab_bar)
         self.outline_column.hide_requested.connect(lambda: self.set_columns(outline=False))
         self.details_column.hide_requested.connect(lambda: self.set_columns(details=False))
@@ -309,18 +326,21 @@ class MainWindow(QMainWindow):
         """Fill the visible columns for the main paper of the current tab, once per paper."""
         main = self.tab().main if self.tab() else None
         key = main.key if main else None
-        if self.outline_column.isVisibleTo(self) and self._shown_for.get("outline", False) != key:
-            self._shown_for["outline"] = key
-            self.outline.show_outline(self._outline_entries(main) if main else [], len(main.view.doc) if main else 0)
+        if self.outline_column.isVisibleTo(self):
+            if self._shown_for.get("outline", False) != key:
+                self._shown_for["outline"] = key
+                self.outline.show_outline(self._outline_entries(main) if main else [], len(main.view.doc) if main else 0)
+            self.outline.sync_position(main.view if main else None)
         self.details.bind_view(main.view if main else None)
         if self._shown_for.get("details", False) != key:
             self._shown_for["details"] = key
             self.details.show_for(main.view.doc.source.document_id if main else None)
         self.comments.refresh()
+        self.bookmarks.refresh()
 
     def _outline_entries(self, main):
         if main.key not in self.outlines:
-            self.outlines[main.key] = main.view.doc.pdf.outline()
+            self.outlines[main.key] = read_outline(main.view.doc.pdf)
         return self.outlines[main.key]
 
     # ---- library --------------------------------------------------------------------------
@@ -415,6 +435,8 @@ class MainWindow(QMainWindow):
         if self.sender() is self.main_view():
             self.page_field.show_page(self.main_view())
             self.sync_zoom_label()
+            if self.outline_column.isVisibleTo(self):
+                self.outline.sync_position(self.main_view())
 
     def _add_tab(self, tab):
         index = self.tabs.addTab(tab, "")
@@ -469,6 +491,24 @@ class MainWindow(QMainWindow):
                 opener.receive([path])
             else:
                 self.open_source(FileSource(path))
+
+    def dragEnterEvent(self, event):
+        if _dropped_pdf_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        paths = _dropped_pdf_files(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        if opener := getattr(self, "file_opener", None):
+            opener.receive(paths)
+        else:
+            for path in paths:
+                self.open_source(FileSource(path))
+        event.acceptProposedAction()
 
     # ---- renaming a tab --------------------------------------------------------------------
     def rename_tab(self, index):

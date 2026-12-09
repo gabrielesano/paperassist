@@ -52,7 +52,7 @@ class Workspace:
         self.library = Library(self.data_dir)
         self.jobs = {}
         self.cancellations = {}
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='paperassist')
+        self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='paperassist')
         self.slots = threading.BoundedSemaphore(8)
         self.download_lock = threading.Lock()
         self.job_lock = threading.RLock()
@@ -77,6 +77,12 @@ class Workspace:
 
     def save_view(self, document_id, view):
         return self.library.save_view(document_id, view)
+
+    def get_bookmarks(self, document_id):
+        return self.library.get_bookmarks(document_id)
+
+    def save_bookmarks(self, document_id, bookmarks):
+        return self.library.save_bookmarks(document_id, bookmarks)
 
     def get_session(self):
         return self.library.get_session()

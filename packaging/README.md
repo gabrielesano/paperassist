@@ -6,10 +6,11 @@ For the single-file per-user Windows setup executable, see
 For the Apple Silicon `.app` and drag-to-Applications `.dmg`, see
 [macOS packaging](macos/README.md). The Linux installer workflow is documented below.
 
-The current release is **0.5.0**. It introduces the updated application icon,
-References panel sorting, expanded anchor-based Back history, and annotation
-toolbar polish. See the
-[release notes](../docs/releases/0.5.0.md).
+The current release is **0.6.0**. It adds persistent per-PDF bookmarks and the
+left-sidebar Bookmarks manager, saved comment editing, double/triple-click
+selection, active-section outline tracking, drag-and-drop PDF opening/import,
+and **Export PDF…**. See the
+[release notes](../docs/releases/0.6.0.md).
 The build commands below produce the current source version. See
 [0.3.0 release acceptance](../docs/development/release-0.3.0.md)
 for the previous release and

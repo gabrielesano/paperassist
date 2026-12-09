@@ -34,6 +34,20 @@ _LIGHTWEIGHT_SELECT = """
     json_extract(extracted, '$.manual') AS manual_json,
     CASE WHEN json_extract(extracted, '$.verified') IS NOT NULL THEN 1 ELSE 0 END AS has_verified
 """
+_RESOLUTION_SELECT = """
+    id, sha256, filename, source_path, size, title, authors, year, doi, pages,
+    metadata_status, work_id, revision, created_at, stored_name, label, revision_sha256,
+    json_extract(extracted, '$.candidates') AS candidates_json,
+    json_extract(extracted, '$.verified') AS verified_json,
+    json_extract(extracted, '$.manual') AS manual_json,
+    json_extract(extracted, '$.sources') AS sources_json,
+    CASE WHEN metadata_status = 'corrected' AND json_extract(extracted, '$.manual') IS NULL
+         THEN json_extract(extracted, '$.title') END AS extracted_title,
+    CASE WHEN metadata_status = 'corrected' AND json_extract(extracted, '$.manual') IS NULL
+         THEN json_extract(extracted, '$.authors') END AS extracted_authors,
+    CASE WHEN metadata_status = 'corrected' AND json_extract(extracted, '$.manual') IS NULL
+         THEN json_extract(extracted, '$.year') END AS extracted_year
+"""
 
 
 def _fts_expr(prefix: str = "") -> str:
@@ -275,6 +289,10 @@ class Library:
                     document_id INTEGER PRIMARY KEY REFERENCES documents(id),
                     content TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    document_id INTEGER PRIMARY KEY REFERENCES documents(id),
+                    content TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS reference_analyses (source_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS reference_manual_links (
                     source_id TEXT NOT NULL,
@@ -427,6 +445,33 @@ class Library:
         return result
 
     @staticmethod
+    def _resolution_document(row):
+        result = dict(row)
+        candidates_json = result.pop("candidates_json", None)
+        verified_json = result.pop("verified_json", None)
+        manual_json = result.pop("manual_json", None)
+        sources_json = result.pop("sources_json", None)
+        extracted_title = result.pop("extracted_title", None)
+        extracted_authors = result.pop("extracted_authors", None)
+        extracted_year = result.pop("extracted_year", None)
+        metadata = {
+            "candidates": json.loads(candidates_json) if candidates_json else {},
+            "sources": json.loads(sources_json) if sources_json else {},
+        }
+        if verified_json is not None:
+            metadata["verified"] = json.loads(verified_json)
+        if manual_json is not None:
+            metadata["manual"] = json.loads(manual_json)
+        if extracted_title is not None:
+            metadata["title"] = extracted_title
+        if extracted_authors is not None:
+            metadata["authors"] = extracted_authors
+        if extracted_year is not None:
+            metadata["year"] = extracted_year
+        result["metadata"] = metadata
+        return result
+
+    @staticmethod
     def _search_blob(doc: dict) -> str:
         verified = doc["metadata"].get("verified") or {}
         fields = [str(doc.get(key) or "") for key in
@@ -550,6 +595,13 @@ class Library:
                     documents.append(doc)
         return documents
 
+    def list_resolution_documents(self) -> list[dict]:
+        """Lean projection for reference matching without loading header_text, ocr, or evidence."""
+        sql = f"SELECT {_RESOLUTION_SELECT} FROM documents ORDER BY title COLLATE NOCASE, id"
+        with self._connect() as db:
+            rows = db.execute(sql).fetchall()
+        return [self._resolution_document(row) for row in rows]
+
     def status_counts(self) -> tuple[int, list[int]]:
         with self._connect() as db:
             rows = db.execute("SELECT id, metadata_status FROM documents ORDER BY title COLLATE NOCASE, id").fetchall()
@@ -632,6 +684,32 @@ class Library:
         documents = [self.get_document(doc_id) for doc_id in ids]
         return export_documents_bibtex(documents)
 
+    def default_export_name(self, document_id: int) -> str:
+        return self._base_name(self.get_document(document_id))
+
+    def export_pdf(self, document_id: int, target_path: str | Path, *, annotated: bool = True) -> Path:
+        target = Path(target_path).expanduser()
+        if not target.name or target.name in (".", ".."):
+            raise ValueError("Choose a valid PDF filename.")
+        parent = target.parent.resolve(strict=True)
+        if not parent.is_dir():
+            raise ValueError("Destination folder does not exist.")
+        dest = parent / target.name
+        library_root = self.data_dir.resolve()
+        if dest == library_root or library_root in dest.parents:
+            raise ValueError("Choose a destination outside the PaperAssist library folder.")
+        data, _ = self.read_pdf(document_id, annotated=annotated)
+        fd, temp_name = tempfile.mkstemp(dir=parent, suffix=".part")
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+            os.replace(temp, dest)
+            return dest
+        finally:
+            temp.unlink(missing_ok=True)
+
     def remove_documents(self, document_ids: list[int]) -> int:
         """Delete library copies, annotations, notes, and cached analyses for these document IDs."""
         if not isinstance(document_ids, (list, tuple, set)) or any(type(v) is not int or v <= 0 for v in document_ids):
@@ -658,7 +736,7 @@ class Library:
                             WHERE id = ? AND preferred_file_id IN ({placeholders})""",
                         (work_id, *ids, work_id, *ids),
                     )
-                for table, column in (("notes", "document_id"), ("document_views", "document_id")):
+                for table, column in (("notes", "document_id"), ("document_views", "document_id"), ("bookmarks", "document_id")):
                     db.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", ids)
                 db.execute(f"DELETE FROM reference_analyses WHERE source_id IN ({placeholders})", str_ids)
                 db.execute(
@@ -1090,3 +1168,51 @@ class Library:
             with self._connect() as db:
                 db.execute("INSERT INTO notes VALUES (?, ?) ON CONFLICT(document_id) DO UPDATE SET content = excluded.content", (document_id, json.dumps(notes)))
         return notes
+
+    def get_bookmarks(self, document_id: int) -> list[dict]:
+        self.get_document(document_id)
+        with self._connect() as db:
+            row = db.execute("SELECT content FROM bookmarks WHERE document_id = ?", (document_id,)).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def save_bookmarks(self, document_id: int, bookmarks: list[dict]) -> list[dict]:
+        if not isinstance(bookmarks, list):
+            raise ValueError("Bookmarks must be a list")
+        with self._lock:
+            doc = self.get_document(document_id)
+            normalized = []
+            seen_ids = set()
+            for item in bookmarks:
+                if not isinstance(item, dict):
+                    raise ValueError("Each bookmark must be a dictionary")
+                bid = item.get("id")
+                if not isinstance(bid, str) or not bid.strip():
+                    raise ValueError("Bookmark id must be a non-empty string")
+                if bid in seen_ids:
+                    raise ValueError(f"Duplicate bookmark id: {bid}")
+                seen_ids.add(bid)
+                page = item.get("page")
+                if type(page) is not int or not 1 <= page <= doc["pages"]:
+                    raise ValueError("Bookmark page must be a valid page number in this PDF")
+                offset = item.get("offset")
+                if type(offset) not in (int, float) or not math.isfinite(offset) or not -10.0 <= float(offset) <= 10.0:
+                    raise ValueError("Invalid bookmark offset")
+                left = item.get("left", 0.0)
+                if type(left) not in (int, float) or not math.isfinite(left) or not 0.0 <= float(left) <= 1.0:
+                    raise ValueError("Invalid bookmark horizontal position")
+                label = item.get("label", "")
+                if not isinstance(label, str):
+                    raise ValueError("Bookmark label must be a string")
+                normalized.append({
+                    "id": bid,
+                    "page": page,
+                    "offset": float(offset),
+                    "left": float(left),
+                    "label": " ".join(label.split())[:120],
+                })
+            with self._connect() as db:
+                db.execute(
+                    "INSERT INTO bookmarks VALUES (?, ?) ON CONFLICT(document_id) DO UPDATE SET content = excluded.content",
+                    (document_id, json.dumps(normalized)),
+                )
+        return normalized
