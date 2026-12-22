@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -136,6 +137,31 @@ def sync_manual_links(db, source_id: str, refs: list[dict]) -> None:
             rows.append((source, reference_key(ref.get("raw", "")), str(target)))
     if rows:
         db.executemany("INSERT OR IGNORE INTO reference_manual_links VALUES (?, ?, ?)", rows)
+
+
+def _create_removed_documents(db):
+    """Retired document IDs, so that an ID only ever stands for one exact PDF.
+
+    Earlier versions removed papers without recording them, but a manual reference link
+    may still name one: those IDs are retired here, their PDF unknown. One transaction
+    covers the table and this backfill, so an interrupted first run repeats both.
+    """
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    db.execute("CREATE TABLE IF NOT EXISTS removed_documents (id INTEGER PRIMARY KEY, sha256 TEXT)")
+    targets = set()
+    for (payload,) in db.execute("SELECT payload FROM reference_analyses").fetchall():
+        try:
+            for ref in json.loads(payload)["references"]:
+                if ref.get("manual_link"):
+                    target = str(ref.get("manual_target_id") or ref.get("local_document_id"))
+                    # Anything else would fail to insert, or (NULL) silently retire a new ID.
+                    if target.isdecimal() and len(target) < 16:
+                        targets.add(int(target))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    db.executemany("""INSERT OR IGNORE INTO removed_documents (id)
+        SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM documents WHERE id = ?1)""", [(target,) for target in targets])
 
 
 def _work_identifiers(doi: str | None, metadata: dict) -> list[tuple[str, str]]:
@@ -264,6 +290,9 @@ class Library:
             had_manual_links = bool(db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reference_manual_links'"
             ).fetchone())
+            had_removed_documents = bool(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'removed_documents'"
+            ).fetchone())
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS documents (
                     id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE,
@@ -362,6 +391,8 @@ class Library:
                         db.execute("UPDATE documents SET work_id = ? WHERE id = ?", (work_id, row["id"]))
                     for scheme, val in identifiers:
                         db.execute("INSERT OR IGNORE INTO work_identifiers VALUES (?, ?, ?)", (work_id, scheme, val))
+            if not had_removed_documents:
+                _create_removed_documents(db)
         self._reconcile()
         # Release the init connection so constructing Library() alone leaves no WAL sidecars or locks.
         self.close()
@@ -564,35 +595,29 @@ class Library:
             self._rename(document_id)
 
     def list_documents(self, query: str = "", *, lightweight: bool = False) -> list[dict]:
-        needle = query.casefold().strip()
+        """Papers containing every word of the query, in any order; all papers for a blank query."""
+        words = query.split()
+        needles = [word.casefold() for word in words]
         cols = _LIGHTWEIGHT_SELECT if lightweight else "*"
-        params: tuple = ()
-        where = ""
-        if len(needle) >= 3:
-            if lightweight:
-                cols += ", (SELECT search_text FROM documents_fts WHERE rowid = documents.id) AS _search_text"
-            where = " WHERE id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH '\"' || replace(?, '\"', '\"\"') || '\"')"
-            params = (needle,)
-        elif needle:
-            if lightweight:
-                cols += ", (SELECT search_text FROM documents_fts WHERE rowid = documents.id) AS _search_text"
-            escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where = " WHERE id IN (SELECT rowid FROM documents_fts WHERE lower(search_text) LIKE '%' || ? || '%' ESCAPE '\\')"
-            params = (escaped,)
+        if lightweight and words:
+            cols += ", (SELECT search_text FROM documents_fts WHERE rowid = documents.id) AS _search_text"
+        # The trigram index cannot look up words under three characters; the filter below checks all of them.
+        match = " AND ".join('"' + word.replace('"', '""') + '"' for word in words if len(word) >= 3)
+        where = " WHERE id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?)" if match else ""
         sql = f"SELECT {cols} FROM documents{where} ORDER BY title COLLATE NOCASE, id"
         with self._connect() as db:
-            rows = db.execute(sql, params).fetchall()
+            rows = db.execute(sql, (match,) if match else ()).fetchall()
         documents = []
         for row in rows:
             if lightweight:
-                search_text = row["_search_text"] if needle else ""
+                text = (row["_search_text"] or "") if words else ""
                 doc = self._lightweight_document(row)
-                if not needle or needle in (search_text or "").casefold():
-                    documents.append(doc)
             else:
                 doc = self._document(row)
-                if not needle or needle in self._search_blob(doc).casefold():
-                    documents.append(doc)
+                text = self._search_blob(doc) if words else ""
+            text = text.casefold()
+            if all(needle in text for needle in needles):
+                documents.append(doc)
         return documents
 
     def list_resolution_documents(self) -> list[dict]:
@@ -687,7 +712,9 @@ class Library:
     def default_export_name(self, document_id: int) -> str:
         return self._base_name(self.get_document(document_id))
 
-    def export_pdf(self, document_id: int, target_path: str | Path, *, annotated: bool = True) -> Path:
+    def export_pdf(self, document_id: int, target_path: str | Path, *, annotated: bool = True,
+                   transform: Callable[[bytes], bytes] | None = None) -> Path:
+        """Write a copy of the paper outside the library; transform, if given, changes the copy only."""
         target = Path(target_path).expanduser()
         if not target.name or target.name in (".", ".."):
             raise ValueError("Choose a valid PDF filename.")
@@ -699,6 +726,8 @@ class Library:
         if dest == library_root or library_root in dest.parents:
             raise ValueError("Choose a destination outside the PaperAssist library folder.")
         data, _ = self.read_pdf(document_id, annotated=annotated)
+        if transform:
+            data = transform(data)
         fd, temp_name = tempfile.mkstemp(dir=parent, suffix=".part")
         temp = Path(temp_name)
         try:
@@ -746,6 +775,8 @@ class Library:
                 if shas:
                     sha_placeholders = ",".join("?" * len(shas))
                     db.execute(f"DELETE FROM publication_evidence_v4 WHERE sha IN ({sha_placeholders})", shas)
+                db.execute(f"INSERT OR REPLACE INTO removed_documents (id, sha256) "
+                           f"SELECT id, sha256 FROM documents WHERE id IN ({placeholders})", ids)
                 db.execute(f"DELETE FROM documents WHERE id IN ({placeholders})", ids)
             for path in files:
                 try:
@@ -797,7 +828,8 @@ class Library:
         with resolved.open('rb') as stream:
             document = self._import_stream(stream, resolved.name, str(resolved))
         if document['duplicate']:
-            self._read_pdf(document, document['revision'])
+            # A damaged current revision must not keep the paper shut: the reader offers an older one.
+            self.newest_intact(document['id'])
         return document
 
     @staticmethod
@@ -826,9 +858,8 @@ class Library:
             revision = document['revision']
             expected = self._pdf_path(document, 0 if original else revision)
             if (original or revision) and path == expected.parent.resolve() / expected.name:
-                if original and revision:
-                    self._read_pdf(document, 0)
-                self._read_pdf(document, revision)
+                # Only the requested file must be intact; a damaged revision is reported when the paper opens.
+                self._read_pdf(document, 0 if original else revision)
                 return document
         raise ValueError('This managed PDF is missing from the catalog or is an older revision. Open the paper from Library.')
 
@@ -855,7 +886,7 @@ class Library:
                         if not dest.exists():  # repair an original that was deleted from disk
                             name = row["stored_name"] or self._free_name(db, doc, self._base_name(doc))
                             dest = self.originals / name
-                            os.replace(temp, dest)
+                            paths.publish(temp, dest)
                             db.execute("UPDATE documents SET stored_name = ? WHERE id = ?", (name, row["id"]))
                             verified_copy = dest
                         if doc["metadata"].get("parser_version", 0) < PARSER_VERSION:
@@ -867,16 +898,24 @@ class Library:
                         if not check.read(1024).lstrip().startswith(b"%PDF-"):
                             raise ValueError("File is not a PDF")
                     metadata = extract_metadata(temp, filename)
+                    # An ID stands for one exact PDF for good: saved reference links name it. A removed PDF
+                    # takes its own ID back; any other gets one above all IDs ever used. Older app versions
+                    # do not fill removed_documents, so both tables are always consulted.
                     cursor = db.execute("""INSERT INTO documents
-                        (sha256, filename, source_path, size, title, authors, year, doi, pages,
-                         metadata_status, extracted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (id, sha256, filename, source_path, size, title, authors, year, doi, pages,
+                         metadata_status, extracted) VALUES (COALESCE(
+                            (SELECT MAX(id) FROM removed_documents
+                             WHERE sha256 = ?1 AND id NOT IN (SELECT id FROM documents)),
+                            (SELECT COALESCE(MAX(id), 0) + 1 FROM
+                             (SELECT id FROM documents UNION ALL SELECT id FROM removed_documents))
+                         ), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)""",
                         (sha, filename, source_path, size, metadata["title"], metadata["authors"],
                          metadata.get("year"), None, metadata["pages"], "needs_review", json.dumps(metadata)))
                     document_id = cursor.lastrowid
                     # The row exists first because an unnamed file is called Untitled_<id>.
                     doc = self._document(db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone())
                     name = self._free_name(db, doc, self._base_name(doc))
-                    os.replace(temp, self.originals / name)  # `name` is free, so nothing is overwritten
+                    paths.publish(temp, self.originals / name)  # `name` is free, so nothing is overwritten
                     db.execute("UPDATE documents SET stored_name = ? WHERE id = ?", (name, document_id))
                 result = self.get_document(document_id)
                 result["duplicate"] = False
@@ -889,7 +928,9 @@ class Library:
         return self._existing_pdf_path(document, document['revision'] if annotated else 0)
 
     def has_pdf(self, document: dict, annotated: bool = True) -> bool:
-        return self._pdf_path(document, document.get('revision', 0) if annotated else 0).is_file()
+        """Whether the paper can be offered: the original can stand in for a missing saved revision."""
+        revision = document.get('revision', 0) if annotated else 0
+        return self._pdf_path(document, revision).is_file() or self._pdf_path(document, 0).is_file()
 
     def _pdf_path(self, document, revision):
         if revision:
@@ -904,11 +945,35 @@ class Library:
             raise FileNotFoundError(f"Missing saved PDF for document {document['id']}, revision {revision}")
         raise FileNotFoundError(f"Missing original PDF for document {document['id']}")
 
-    def read_pdf(self, document_id: int, annotated: bool = True) -> tuple[bytes, int]:
-        """Return verified bytes and the revision from the same catalog lookup."""
+    def read_pdf(self, document_id: int, annotated: bool = True, *,
+                 instead: tuple[int, int] | None = None) -> tuple[bytes, int]:
+        """Return verified bytes and the revision from the same catalog lookup.
+
+        instead=(damaged, older) returns the older version's bytes, but only while damaged is still
+        the current revision. The revision returned stays the current one, so the next save creates
+        a new file and leaves the damaged one in place.
+        """
         document = self.get_document(document_id)
         revision = document['revision'] if annotated else 0
-        return self._read_pdf(document, revision), revision
+        source = instead[1] if instead and instead[0] == revision else revision
+        return self._read_pdf(document, source), revision
+
+    def newest_intact(self, document_id: int) -> int:
+        """The current revision if its file is intact, else the newest older one that is (0: the original).
+
+        Raises the current revision's own error when no version can be read.
+        """
+        document = self.get_document(document_id)
+        current = document['revision']
+        for revision in range(current, -1, -1):
+            try:
+                self._read_pdf(document, revision)
+                return revision
+            except (OSError, ValueError):
+                continue
+        # Read it again rather than keep the first error: a stored exception keeps its whole call stack alive.
+        self._read_pdf(document, current)
+        return current
 
     @staticmethod
     def _matches_original(document, data):
@@ -919,7 +984,8 @@ class Library:
         if not revision:
             if hashlib.sha256(data).hexdigest() != document['sha256']:
                 raise ValueError('The managed original has changed. Restore its original bytes before opening it.')
-        elif digest := document['revision_sha256']:
+        # The catalog keeps the digest of the current revision only.
+        elif revision == document['revision'] and (digest := document['revision_sha256']):
             if hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError('The saved PDF revision has changed. Restore its saved bytes before opening it.')
         # Older saves were incremental too, so their original PDF is still the prefix.
@@ -945,7 +1011,7 @@ class Library:
                 reader = PdfReader(temp)
                 if reader.is_encrypted or not len(reader.pages):
                     raise ValueError("Invalid PDF")
-                os.replace(temp, self._pdf_path(doc, expected_revision + 1))
+                paths.publish(temp, self._pdf_path(doc, expected_revision + 1))
                 with self._connect() as db:
                     db.execute("UPDATE documents SET revision = revision + 1, revision_sha256 = ? WHERE id = ?",
                                (digest, document_id))

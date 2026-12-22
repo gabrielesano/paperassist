@@ -29,6 +29,11 @@ throttling, and consolidates the native UI and packaging stack. See
 
 ## Completed transitions and automated acceptance
 
+- Prepared `0.7.0` with word-based **Library** search and the **Added** column,
+  optional comments in **Export PDF…**, running-text copy, zoom around the
+  pointer, flushed saves with an offer to open an older intact revision,
+  render-process recovery, and paper IDs that are never reused. See the
+  [release notes](releases/0.7.0.md).
 - Prepared `0.6.0` with persistent per-PDF bookmarks and the left-sidebar
   Bookmarks manager, saved comment editing, double/triple-click reader
   selection, active-section outline tracking, drag-and-drop PDF opening/import,

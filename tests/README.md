@@ -8,6 +8,13 @@ QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 python -m paperassist --self-test tests/fixtures/pdfjs-annotations.pdf
 ```
 
+On Linux or macOS the modules can also run six at a time, one process each, which
+is much faster; the command exits non-zero when any module fails:
+
+```bash
+(cd tests && ls test_*.py) | QT_QPA_PLATFORM=offscreen xargs -P 6 -I{} python -m unittest discover -s tests -p {}
+```
+
 Use focused unittest tests for library integrity, deterministic metadata, citation
 analysis and native UI behavior. Generated fixtures use temporary directories. The
 private PDF corpus stays outside Git. The retired web reader's synthetic PDF and

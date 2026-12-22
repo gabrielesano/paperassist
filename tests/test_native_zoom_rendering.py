@@ -84,6 +84,23 @@ class ZoomRenderingTests(QtTestCase):
                 view.close()
                 doc.pdf.close()
 
+    def test_a_page_delivered_twice_keeps_the_first_pixels(self):
+        with tempfile.TemporaryDirectory() as folder:
+            doc = PdfDocument(FileSource(make_pdf(Path(folder) / "paper.pdf", pages=1)))
+            view = PdfView(doc, self.client)
+            view.resize(500, 600)
+            view.show()
+            try:
+                self.pump(lambda: view.has_page(0))
+                entry, drawn = view.cache.get(0), len(view.render_seconds)
+                view._page_ready(view.doc_id, 0, entry[0], 1, 1, bytes(3), 0)
+                self.assertIs(view.cache.get(0), entry)
+                self.assertEqual(len(view.render_seconds), drawn)
+            finally:
+                view.release()
+                view.close()
+                doc.pdf.close()
+
     def test_page_boundary_crossing_at_400_percent_keeps_scale_and_avoids_redundant_rerender(self):
         with tempfile.TemporaryDirectory() as folder:
             path = make_pdf(Path(folder) / "paper.pdf", pages=3)

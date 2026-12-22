@@ -1,14 +1,19 @@
-"""Engine-private PDF annotation reading and incremental writing.
+"""PDF annotation reading and incremental writing.
 
 Explicit appearances make the same revision render identically before and after
 Save. Recoloring preserves existing curves/resources instead of guessing their shape.
 """
 import io
+from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import (ArrayObject, ContentStream, DecodedStreamObject, DictionaryObject,
+from pypdf.generic import (ArrayObject, BooleanObject, ContentStream, DecodedStreamObject, DictionaryObject,
                            FloatObject, NameObject, NullObject, NumberObject, RectangleObject, TextStringObject)
+
+OUTLINE = 1  # points; the dashed line that marks a commented phrase, as in the reader
+NOTE_SIZE, NOTE_MARGIN, NOTE_STEP = 24, 12, 28  # points; 24 is the size Poppler gives every note icon
 
 
 def incremental_writer(data):
@@ -150,8 +155,78 @@ def apply_edits(data, edits):
     return _serialize(writer)
 
 
+def add_comments(data, notes):
+    """Return a copy of a PDF that carries library comments as standard annotations.
+
+    One incremental update, so the input stays an exact prefix. A comment on a phrase becomes
+    an outlined highlight on each of its pages, with the text on the first only, so readers
+    list it once. Any other comment becomes a closed note near the top left of its page.
+    """
+    from .comments import note_color, note_rects, quote  # comments.py needs Qt; this module must not
+    from .engine import Pdf
+
+    edits, stacked = [], Counter()
+    with closing(Pdf(data)) as pdf:
+        for note in notes:
+            if not isinstance(note, dict):
+                continue
+            color = [int(note_color(note)[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            text = str(note.get('text') or '')
+            lines = {}
+            for page, rect in note_rects(note, pdf):
+                lines.setdefault(page, []).append(rect)
+            for page in sorted(lines):
+                frame = pdf.frame(page)
+                # Corners as displayed: upper left, upper right, lower left, lower right.
+                quads = [[v for corner in ((r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1))
+                          for v in frame.to_pdf(*corner)] for r in lines[page]]
+                edits.append(('comment', page, {'quads': quads, 'color': color,
+                                                'text': text if page == min(lines) else None}))
+            if lines:
+                continue
+            page = note.get('page')
+            page = page - 1 if type(page) is int and 1 <= page <= len(pdf.sizes) else 0
+            if quoted := str(quote(note)).strip():
+                text = f'\u201c{quoted}\u201d\n\n{text}'
+            # Notes on one page run down its left edge, then start another column.
+            rows = max(1, int((pdf.sizes[page][1] - 2 * NOTE_MARGIN) // NOTE_STEP))
+            column, row = divmod(stacked[page], rows)
+            stacked[page] += 1
+            point = pdf.frame(page).to_pdf(NOTE_MARGIN + column * NOTE_STEP, NOTE_MARGIN + row * NOTE_STEP)
+            edits.append(('comment', page, {'point': point, 'color': color, 'text': text}))
+    return apply_edits(data, edits) if edits else data
+
+
+def _comment(writer, color, text, quads=None, point=None):
+    """A highlight over quads, or a note at point. No date: the library does not record one."""
+    annotation = DictionaryObject({NameObject('/Type'): NameObject('/Annot'), NameObject('/C'): numbers(color),
+                                   NameObject('/T'): TextStringObject('PaperAssist')})
+    if text is not None:
+        # PDF separates the paragraphs of an annotation's text with carriage returns.
+        annotation[NameObject('/Contents')] = TextStringObject(text.replace('\r\n', '\n').replace('\n', '\r'))
+    if quads:
+        box = bounds([p for quad in quads for p in zip(quad[::2], quad[1::2])], OUTLINE / 2)
+        annotation.update({NameObject('/Subtype'): NameObject('/Highlight'), NameObject('/F'): NumberObject(4),
+                           NameObject('/Rect'): RectangleObject(box),
+                           NameObject('/QuadPoints'): numbers(v for quad in quads for v in quad)})
+        # No fill: the text and the reader's own highlights underneath stay as they are.
+        content = '{:.6f} {:.6f} {:.6f} RG '.format(*color) + f'{OUTLINE} w [{4 * OUTLINE} {2 * OUTLINE}] 0 d\n'
+        for x0, y0, x1, y1, x2, y2, x3, y3 in quads:
+            content += f'{x0} {y0} m {x1} {y1} l {x3} {y3} l {x2} {y2} l h S\n'
+        annotation[NameObject('/AP')] = appearance(writer, annotation['/Rect'], content, 1)
+    else:
+        x, y = point
+        # Print, NoZoom and NoRotate: the icon stays upright, hanging from its top left corner.
+        annotation.update({NameObject('/Subtype'): NameObject('/Text'), NameObject('/Name'): NameObject('/Comment'),
+                           NameObject('/F'): NumberObject(28), NameObject('/Open'): BooleanObject(False),
+                           NameObject('/Rect'): RectangleObject((x, y - NOTE_SIZE, x + NOTE_SIZE, y))})
+    return annotation
+
+
 def _apply(writer, kind, page, **values):
-    if kind in ('highlight', 'ink'):
+    if kind == 'comment':
+        writer.add_annotation(page, _comment(writer, **values))
+    elif kind in ('highlight', 'ink'):
         color, opacity = values['color'], values.get('opacity', 1)
         annotation = DictionaryObject({NameObject('/Type'): NameObject('/Annot'), NameObject('/F'): NumberObject(4),
                                        NameObject('/C'): numbers(color), NameObject('/CA'): FloatObject(opacity),

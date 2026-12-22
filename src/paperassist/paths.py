@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+import errno
 import json
 import os
 import sys
@@ -128,6 +129,28 @@ def _restrict_windows_acl(path: Path) -> None:
             kernel32.LocalFree(sid_str.value)
         if token.value:
             kernel32.CloseHandle(token)
+
+
+def publish(temp, target):
+    """Move a finished file into place so that it survives a power cut.
+
+    The bytes must be on disk before the name points to them, and the name before anything
+    records it: the catalog flushes every commit and must not get ahead of its files.
+    """
+    # Windows cannot flush a read-only handle; elsewhere reading is enough, also for a read-only file.
+    with open(temp, 'r+b' if _is_windows() else 'rb') as file:
+        os.fsync(file.fileno())
+    os.replace(temp, target)
+    if _is_windows():  # directories cannot be opened there, and os.replace is enough
+        return
+    descriptor = os.open(Path(target).parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        if error.errno != errno.EINVAL:  # some network file systems cannot flush a directory
+            raise
+    finally:
+        os.close(descriptor)
 
 
 def write_json_atomic(path, data, mode=None, **dump_kwargs):

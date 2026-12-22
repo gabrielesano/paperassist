@@ -1,23 +1,27 @@
 """The library list and paper metadata editor: search, open, edit, refresh, and import PDFs."""
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QWidget)
 
+from paperassist import settings
 from paperassist.library import MAX_LABEL, manual_fields, pdf_files
 from paperassist.paths import format_size
 from paperassist.settings import PROVIDER_NAMES
 
+from .annotations import add_comments
 from .dialogs import ElidedLabel, setup_dialog
 from .jobs import JobWatcher
 from .source import display_title
-from .theme import FlowLayout, serif_heading_font, set_props
+from .theme import FlowLayout, parse_zoom, serif_heading_font, set_props
 
-TITLE, TAB_NAME, AUTHORS, YEAR, METADATA = range(5)
+TITLE, TAB_NAME, AUTHORS, YEAR, METADATA, ADDED = range(6)
+DEFAULT_SIZE = QSize(960, 600)
 REVIEW = QColor("#a15c00")  # amber: not an error, a paper whose metadata nobody confirmed
 NEEDS_REVIEW = ("needs_review", "incomplete")
 OCR_TIP = ("OCR runs locally and can take up to about a minute per paper. It never modifies the PDF, "
@@ -44,6 +48,14 @@ def _dropped_import_paths(mime_data) -> list[str]:
         str(p) for url in mime_data.urls()
         if url.isLocalFile() and ((p := Path(url.toLocalFile())).is_dir() or (p.is_file() and p.suffix.lower() == ".pdf"))
     ]
+
+
+def _local_time(stamp):
+    """The catalog's UTC creation stamp as local time; None when it is missing or unreadable."""
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 class MetadataDialog(QDialog):
@@ -102,12 +114,16 @@ class MetadataDialog(QDialog):
 class PaperItem(QTreeWidgetItem):
     def __lt__(self, other):
         column = self.treeWidget().sortColumn()
-        left, right = self.text(column), other.text(column)
-        if column == YEAR:
-            if bool(left) != bool(right):
+        if column == ADDED:  # the cell shows the day only; the full stamp orders papers added together
+            left, right = self.data(ADDED, Qt.UserRole), other.data(ADDED, Qt.UserRole)
+        else:
+            left, right = self.text(column), other.text(column)
+        if column in (YEAR, ADDED):
+            if bool(left) != bool(right):  # unknown values stay last in both directions
                 ascending = self.treeWidget().header().sortIndicatorOrder() == Qt.AscendingOrder
                 return bool(left) if ascending else bool(right)
-            left, right = int(left or 0), int(right or 0)
+            if column == YEAR:
+                left, right = int(left or 0), int(right or 0)
         else:
             left, right = left.casefold(), right.casefold()
         return (left, self.data(0, Qt.UserRole)) < (right, other.data(0, Qt.UserRole))
@@ -152,13 +168,16 @@ class LibraryDialog(QDialog):
         super().__init__(parent)
         self.workspace, self.watcher = workspace, None
         self.setAcceptDrops(True)
-        self.resize(960, 600)
+        # Larger text needs a larger window, or six columns leave titles too short to recognize.
+        wanted = DEFAULT_SIZE * parse_zoom(settings.preferences().get("ui_zoom"))
+        self.resize(wanted.boundedTo(self.screen().availableSize()).expandedTo(DEFAULT_SIZE))
         self.setMinimumSize(720, 440)
         column, self.heading = setup_dialog(self, "Library")
         self.search = QLineEdit(placeholderText="Search title, tab name, author, year or DOI", clearButtonEnabled=True)
         self.search.setAccessibleName("Search the library")
         self.table = QTreeWidget(objectName="dialog-tree", rootIsDecorated=False, uniformRowHeights=True,
-                                 headerLabels=["Title", "Tab name", "Authors", "Year", "Metadata"])
+                                 headerLabels=["Title", "Tab name", "Authors", "Year", "Metadata", "Added"])
+        self.table.headerItem().setData(ADDED, Qt.InitialSortOrderRole, Qt.DescendingOrder)  # newest first
         self.table.setAccessibleName("Papers")
         self._column_reflow = QTimer(self, singleShot=True, interval=0,
                                      timeout=lambda: self._sync_column_widths(force_minimums=True))
@@ -321,6 +340,7 @@ class LibraryDialog(QDialog):
         fm = self.table.fontMetrics()
         year_w = max(72, fm.horizontalAdvance("2026") + 34)
         meta_w = max(114, fm.horizontalAdvance("Needs review") + 30)
+        added_w = max(96, fm.horizontalAdvance("2026-12-28") + 26)
         has_labels = any(self.table.topLevelItem(i).text(TAB_NAME) for i in range(self.table.topLevelItemCount()))
         tab_w = max(116 if has_labels else 92, fm.horizontalAdvance("Tab name") + 30)
         self._updating_columns = True
@@ -331,12 +351,15 @@ class LibraryDialog(QDialog):
                         self.table.setColumnWidth(YEAR, year_w)
                     if self.table.columnWidth(METADATA) < meta_w:
                         self.table.setColumnWidth(METADATA, meta_w)
+                    if self.table.columnWidth(ADDED) < added_w:
+                        self.table.setColumnWidth(ADDED, added_w)
                 return
-            avail = max(420, (self.table.viewport().width() or (self.width() - 48)) - year_w - meta_w - tab_w)
+            # Title and authors give way first: the other columns hold short values that must not be cut.
+            avail = max(260, (self.table.viewport().width() or (self.width() - 48)) - year_w - meta_w - added_w - tab_w)
             title_w = round(avail * 0.65)
             authors_w = avail - title_w
             for col, width in ((TITLE, title_w), (TAB_NAME, tab_w), (AUTHORS, authors_w),
-                               (YEAR, year_w), (METADATA, meta_w)):
+                               (YEAR, year_w), (METADATA, meta_w), (ADDED, added_w)):
                 self.table.setColumnWidth(col, width)
         finally:
             self._updating_columns = False
@@ -420,6 +443,10 @@ class LibraryDialog(QDialog):
             item = PaperItem([document["title"] or document["filename"], document["label"], document["authors"] or "",
                               str(document["year"] or ""), "Needs review" if review else "Verified" if verified else ""])
             item.setData(0, Qt.UserRole, document["id"])
+            if added := _local_time(document["created_at"]):
+                item.setText(ADDED, f"{added:%Y-%m-%d}")
+                item.setData(ADDED, Qt.UserRole, document["created_at"])
+                item.setToolTip(ADDED, f"Added {added:%Y-%m-%d %H:%M}")
             item.setToolTip(TITLE, document["filename"])
             if review:
                 item.setForeground(METADATA, REVIEW)
@@ -565,6 +592,18 @@ class LibraryDialog(QDialog):
         box.setDefaultButton(QMessageBox.Cancel)
         return box.exec() == QMessageBox.Yes
 
+    def confirm_export_comments(self, count):
+        """True to include the comments, False to leave them out, None to cancel the export."""
+        box = QMessageBox(QMessageBox.Question, "Export PDF",
+                          f"Include {count} comment{'s' if count != 1 else ''} in the exported PDF?",
+                          QMessageBox.Cancel, self)
+        box.setInformativeText("Other PDF readers will show them. Your library does not change.")
+        include = box.addButton("Include comments", QMessageBox.YesRole)
+        without = box.addButton("Without comments", QMessageBox.NoRole)
+        box.setDefaultButton(without)  # a comment may be private: Enter never shares it
+        box.exec()
+        return {include: True, without: False}.get(box.clickedButton())
+
     def compact_revisions(self):
         if self.watcher or self.pending:
             return
@@ -586,10 +625,18 @@ class LibraryDialog(QDialog):
         ids = self.selected_ids()
         if len(ids) != 1 or self.pending:
             return
+        library = self.workspace.library
         try:
-            default_name = self.workspace.library.default_export_name(ids[0])
+            default_name = library.default_export_name(ids[0])
+            notes = [note for note in library.get_notes(ids[0]) if isinstance(note, dict)]
         except KeyError:
             self.refresh()
+            return
+        except Exception as error:
+            self._set_message(f"Could not export PDF: {error}", tone="error")
+            return
+        include = self.confirm_export_comments(len(notes)) if notes else False
+        if include is None:
             return
         chosen, _ = QFileDialog.getSaveFileName(self, "Export PDF", str(Path.home() / default_name), "PDF (*.pdf)")
         if not chosen:
@@ -597,11 +644,13 @@ class LibraryDialog(QDialog):
         if Path(chosen).suffix.lower() != ".pdf":
             chosen = f"{chosen}.pdf"
         try:
-            dest = self.workspace.library.export_pdf(ids[0], chosen)
-        except (OSError, ValueError, KeyError) as error:
+            transform = (lambda data: add_comments(data, notes)) if include else None
+            dest = library.export_pdf(ids[0], chosen, transform=transform)
+        except Exception as error:  # PDF libraries raise many types on unusual files
             self._set_message(f"Could not export PDF: {error}", tone="error")
             return
-        self._set_message(f"Exported {dest.name}.")
+        added = f" with {len(notes)} comment{'s' if len(notes) != 1 else ''}" if include else ""
+        self._set_message(f"Exported {dest.name}{added}.")
 
     def remove_selected(self):
         ids = self.selected_ids()

@@ -468,12 +468,45 @@ class MainWindow(QMainWindow):
 
     def _open_pane(self, source):
         try:
-            pane = self._new_pane(source)
+            try:
+                pane = self._new_pane(source)
+            except Exception:
+                if not self._accept_older_version(source):
+                    raise
+                pane = self._new_pane(source)
         except Exception as error:
             self.statusBar().showMessage(f"Could not open {source.title}: {error}")
             return None
         self.statusBar().clearMessage()  # an earlier failure no longer describes what is open
         return pane
+
+    def _accept_older_version(self, source):
+        """Point a library source at an older version, if its saved one is unreadable and the user agrees."""
+        if not isinstance(source, LibrarySource):
+            return False
+        try:
+            current = source.library.get_document(source.document_id)["revision"]
+            older = source.library.newest_intact(source.document_id)
+        except (KeyError, OSError, ValueError):
+            return False
+        # An intact current revision means the paper failed to open for another reason.
+        if older >= current or not self.ask_older_version(source.title, older, current):
+            return False
+        source.instead = (current, older)
+        return True
+
+    def ask_older_version(self, title, older, current):
+        detail = (f"You can open the previous intact version (revision {older} of {current}). "
+                  "Annotations saved after it are not included." if older else
+                  "You can open the original PDF, without its saved annotations.")
+        box = QMessageBox(QMessageBox.Warning, "Saved version unavailable",
+                          f'The last saved version of "{title}" is missing or damaged.', QMessageBox.Cancel, self)
+        box.setTextFormat(Qt.PlainText)  # a paper title is not markup
+        box.setInformativeText(f"{detail} Nothing is deleted, and saving creates a new version.")
+        accept = box.addButton("Open older version", QMessageBox.AcceptRole)
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.exec()
+        return box.clickedButton() == accept
 
     def _wrap(self, main):
         tab = DocTab(main, self.side_by_side)

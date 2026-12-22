@@ -25,6 +25,7 @@ if pdf_available:
 
     class Client(QObject):
         page_ready = Signal(int, int, float, int, int, bytes, float)
+        drawing_changed = Signal(bool)
 
         def open(self, data, *, inherit_from=None, **_kwargs):
             return 1
@@ -34,6 +35,9 @@ if pdf_available:
 
         def want(self, *args):
             pass
+
+        def failure(self, *args):
+            return ""
 
         def close(self, *args):
             pass
@@ -200,9 +204,12 @@ class CommentsTests(QtTestCase):
             try:
                 rect = pdf.frame(0).rect(50, 530, 300, 550)
                 class Selection:
+                    all_selected = False
+
                     def selected_lines(self):
                         return [(0, rect, "Synthetic phrase")]
-                    doc = type("Document", (), {"pdf": pdf})()
+                    doc = type("Document", (), {"pdf": pdf, "flowing_text": staticmethod(
+                        lambda lines, complete=False: "\n".join(text for _, _, text in lines))})()
                 anchor = capture_anchor(Selection())
                 values = anchor["anchor"]["pages"][0]["rects"][0]
                 for actual, expected in zip(values, (50, 530, 300, 550)):

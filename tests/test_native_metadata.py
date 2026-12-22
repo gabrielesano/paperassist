@@ -2,6 +2,7 @@
 import io
 import os
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ from support import QtTestCase, make_pdf, needs_qt, pdf_available
 from test_ocr import needs_ocr, scan_pdf
 
 if pdf_available:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
 
     from paperassist.paths import format_size
@@ -383,6 +384,85 @@ class LibraryDialogTests(MetadataCase):
             self.dialog.refresh()
             self.assertEqual(self.titles(), expected)
             self.assertEqual(set(self.dialog.selected_ids()), selected)
+
+    def add_with_stamps(self, stamps):
+        for pages, (name, stamp) in enumerate(stamps, 1):
+            document, _ = self.add(f"{name}.pdf", pages)
+            with self.library._connect() as db:
+                db.execute("UPDATE documents SET created_at = ? WHERE id = ?", (stamp, document["id"]))
+
+    def test_added_shows_the_local_date_with_the_time_in_the_tooltip(self):
+        self.add_with_stamps([("late", "2026-03-04 23:30:00"), ("empty", ""), ("junk", "yesterday")])
+        self.dialog.show()
+        table = self.dialog.table
+        self.assertEqual(table.headerItem().text(table.columnCount() - 1), "Added")
+        cells = {table.topLevelItem(i).text(0): (table.topLevelItem(i).text(5), table.topLevelItem(i).toolTip(5))
+                 for i in range(table.topLevelItemCount())}
+        local = datetime(2026, 3, 4, 23, 30, tzinfo=timezone.utc).astimezone()
+        self.assertEqual(cells["late"], (f"{local:%Y-%m-%d}", f"Added {local:%Y-%m-%d %H:%M}"))
+        self.assertEqual(cells["empty"], ("", ""))
+        self.assertEqual(cells["junk"], ("", ""))
+
+    def test_the_added_header_sorts_newest_first_by_full_time_and_keeps_unknowns_last(self):
+        # "first" and "second" share a day; "second" and "twin" share a second, so the id decides.
+        self.add_with_stamps([("unknown", "?"), ("first", "2026-05-02 08:00:00"), ("second", "2026-05-02 09:00:00"),
+                              ("twin", "2026-05-02 09:00:00"), ("old", "2025-12-31 10:00:00")])
+        self.dialog.show()
+        self.app.processEvents()
+        self.assertEqual(self.titles(), ["first", "old", "second", "twin", "unknown"])  # still by title
+        table, header = self.dialog.table, self.dialog.table.header()
+        table.topLevelItem(1).setSelected(True)
+        selected = self.dialog.selected_ids()
+        position = QPoint(header.sectionViewportPosition(5) + 12, header.height() // 2)
+        for expected in (["twin", "second", "first", "old", "unknown"],
+                         ["old", "first", "second", "twin", "unknown"]):
+            QTest.mouseClick(header.viewport(), Qt.LeftButton, Qt.NoModifier, position)
+            self.assertEqual(self.titles(), expected)
+            self.dialog.refresh()
+            self.assertEqual(self.titles(), expected)
+            self.assertEqual(self.dialog.selected_ids(), selected)
+
+    def test_all_columns_fit_without_scrolling_at_default_and_large_interface_sizes(self):
+        from paperassist.native.theme import apply_theme
+
+        for i in range(30):  # enough rows for a vertical scroll bar, which takes width too
+            self.add(f"paper{i}.pdf", i + 1)
+        base_font = self.app.font()
+        try:
+            for zoom in (1.0, 1.5):
+                with self.subTest(zoom=zoom):
+                    apply_theme(base_font=base_font, zoom=zoom)
+                    dialog = LibraryDialog(self.workspace)
+                    self.addCleanup(dialog.deleteLater)
+                    dialog.show()
+                    table = dialog.table
+                    self.assertEqual((dialog.width(), dialog.height()), (960, 600))
+                    # The scroll ranges settle one layout pass after the rows arrive.
+                    self.pump(lambda: table.verticalScrollBar().isVisible() and not table.horizontalScrollBar().maximum())
+                    self.assertLessEqual(table.header().length(), table.viewport().width())
+                    for column, widest in ((3, "2026"), (4, "Needs review"), (5, "2026-12-28")):
+                        width = table.columnWidth(column) - 16
+                        self.assertEqual(table.fontMetrics().elidedText(widest, Qt.ElideRight, width), widest)
+                    if zoom == 1.0:  # at the smallest size, title and authors make room for the rest
+                        dialog.resize(dialog.minimumSize())
+                        self.pump(lambda: table.viewport().width() < 800 and not table.horizontalScrollBar().maximum())
+                    dialog.close()
+        finally:
+            apply_theme(base_font=base_font, zoom=1.0)
+
+    def test_the_default_size_follows_the_interface_size_within_the_screen(self):
+        from PySide6.QtCore import QSize
+        from paperassist import settings
+
+        for zoom, screen, expected in ((1, (1920, 1080), (960, 600)), (1.5, (1920, 1080), (1440, 900)),
+                                       (1.5, (1280, 720), (1280, 720)), (1.5, (800, 500), (960, 600)),
+                                       (0.8, (1920, 1080), (960, 600))):
+            settings.update_preferences({"ui_zoom": zoom})
+            available = type("Screen", (), {"availableSize": lambda self, size=screen: QSize(*size)})()
+            with self.subTest(zoom=zoom, screen=screen), patch.object(LibraryDialog, "screen", return_value=available):
+                dialog = LibraryDialog(self.workspace)
+                self.addCleanup(dialog.deleteLater)
+                self.assertEqual((dialog.width(), dialog.height()), expected)
 
     def test_metadata_menu_refreshes_selected_or_all_even_when_search_is_active(self):
         docs = [self.add(name, pages)[0] for name, pages in (("alpha.pdf", 3), ("Beta.pdf", 4), ("Zeta.pdf", 5))]

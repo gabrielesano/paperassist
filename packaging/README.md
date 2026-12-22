@@ -6,11 +6,10 @@ For the single-file per-user Windows setup executable, see
 For the Apple Silicon `.app` and drag-to-Applications `.dmg`, see
 [macOS packaging](macos/README.md). The Linux installer workflow is documented below.
 
-The current release is **0.6.0**. It adds persistent per-PDF bookmarks and the
-left-sidebar Bookmarks manager, saved comment editing, double/triple-click
-selection, active-section outline tracking, drag-and-drop PDF opening/import,
-and **Export PDF…**. See the
-[release notes](../docs/releases/0.6.0.md).
+The current release is **0.7.0**. It adds word-based Library search and the
+**Added** column, optional comments in **Export PDF…**, running-text copy, zoom
+around the pointer, recovery from damaged saved revisions, and recovery of the
+render process. See the [release notes](../docs/releases/0.7.0.md).
 The build commands below produce the current source version. See
 [0.3.0 release acceptance](../docs/development/release-0.3.0.md)
 for the previous release and

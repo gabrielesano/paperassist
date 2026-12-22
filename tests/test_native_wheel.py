@@ -32,9 +32,9 @@ class WheelGlideTests(QtTestCase):
         self.distance = 3 * WHEEL_LINE_PX  # the offscreen platform keeps the default of 3 lines
         self.assertEqual(QApplication.wheelScrollLines(), 3)
 
-    def wheel(self, delta=-120, modifiers=Qt.NoModifier, phase=Qt.NoScrollPhase, pixel=QPoint()):
-        pos = QPointF(100, 100)
-        event = QWheelEvent(pos, pos, pixel, QPoint(0, delta), Qt.NoButton, modifiers, phase, False)
+    def wheel(self, delta=-120, modifiers=Qt.NoModifier, phase=Qt.NoScrollPhase, pixel=QPoint(),
+              pos=QPointF(100, 100), sideways=0):
+        event = QWheelEvent(pos, pos, pixel, QPoint(sideways, delta), Qt.NoButton, modifiers, phase, False)
         QApplication.sendEvent(self.view.viewport(), event)
         return event
 
@@ -93,6 +93,107 @@ class WheelGlideTests(QtTestCase):
         self.wheel(120, Qt.ControlModifier)
         self.assertGreater(self.view.zoom, zoom)
         self.assertTrue(self.settled())
+
+    def cursor(self, across, down):
+        area = self.view.viewport()
+        return QPointF(round(area.width() * across), round(area.height() * down))
+
+    def drift(self, point, pos):
+        """How far (dx, dy) the page point is now from the cursor."""
+        x, y = self.view.pages.to_content(*point)
+        return (x - self.view.horizontalScrollBar().value() - pos.x(), y - self.bar.value() - pos.y())
+
+    def narrow_window(self):
+        """Room below the maximum zoom for ten notches starting with a page wider than the view."""
+        self.window.resize(700, 800)
+        self.pump()
+
+    def zoom_to(self, zoom):
+        """A zoom with the view in the middle of the document, where both scroll bars have room."""
+        self.view._set_zoom(zoom)
+        self.bar.setValue(self.bar.maximum() // 2)
+        sideways = self.view.horizontalScrollBar()
+        sideways.setValue(sideways.maximum() // 2)
+
+    def assert_held(self, point, pos):
+        for off in self.drift(point, pos):
+            self.assertLessEqual(abs(off), 2)
+
+    def test_ctrl_wheel_keeps_the_point_under_the_cursor_through_ten_notches(self):
+        self.narrow_window()
+        fit = self.view.zoom
+        for zoom in (1.05 * fit, 1.25 * fit):  # already wider than the view, so both directions can scroll
+            for across, down in ((.5, .5), (.8, .7), (.3, .2)):
+                with self.subTest(zoom=zoom, cursor=(across, down)):
+                    self.zoom_to(zoom)
+                    pos = self.cursor(across, down)
+                    point = self.view._locate(pos)
+                    for _ in range(10):
+                        self.wheel(120, Qt.ControlModifier, pos=pos)
+                        self.assert_held(point, pos)
+                    for _ in range(10):
+                        self.wheel(-120, Qt.ControlModifier, pos=pos)
+                        self.assert_held(point, pos)
+                    self.assertAlmostEqual(self.view.zoom, zoom)
+
+    def test_a_point_the_scroll_range_cannot_hold_comes_back_under_the_cursor(self):
+        self.zoom_to(0.5 * self.view.zoom)
+        pos = self.cursor(.6, .5)  # on the page, which is narrower than the view and so stays centered
+        point = self.view._locate(pos)
+        self.wheel(120, Qt.ControlModifier, pos=pos)
+        self.assertGreater(abs(self.drift(point, pos)[0]), 2)
+        self.assertLessEqual(abs(self.drift(point, pos)[1]), 1)
+        for _ in range(11):  # until the page is wide enough to scroll that far
+            self.wheel(120, Qt.ControlModifier, pos=pos)
+        self.assert_held(point, pos)
+
+    def test_scrolling_between_notches_holds_the_new_point(self):
+        self.zoom_to(1.5 * self.view.zoom)
+        pos = self.cursor(.5, .5)
+        self.wheel(120, Qt.ControlModifier, pos=pos)
+        self.bar.setValue(self.bar.value() + 150)
+        point = self.view._locate(pos)
+        self.wheel(120, Qt.ControlModifier, pos=pos)
+        self.assert_held(point, pos)
+
+    def test_small_ctrl_wheel_steps_add_up_to_one_notch(self):
+        start = 1.2 * self.view.zoom
+        self.zoom_to(start)
+        pos = self.cursor(.7, .6)
+        point = self.view._locate(pos)
+        self.wheel(15, Qt.ControlModifier, pos=pos)
+        self.assertAlmostEqual(self.view.zoom, start * 1.1 ** .125)
+        for _ in range(7):
+            self.wheel(15, Qt.ControlModifier, pos=pos)
+        self.assertAlmostEqual(self.view.zoom, start * 1.1)
+        self.assert_held(point, pos)
+
+    def test_horizontal_ctrl_wheel_does_not_zoom(self):
+        before = self.view.zoom, self.view.fit, self.bar.value()
+        self.wheel(0, Qt.ControlModifier, sideways=-120)
+        self.wheel(0, Qt.ControlModifier, sideways=120)
+        self.assertEqual((self.view.zoom, self.view.fit, self.bar.value()), before)
+
+    def test_a_page_smaller_than_the_view_stays_centered(self):
+        self.zoom_to(0.4)
+        pos = self.cursor(.9, .5)
+        point = self.view._locate(pos)
+        for delta in (120, 120, -120, -120, -120):
+            self.wheel(delta, Qt.ControlModifier, pos=pos)
+            left, _, width, _ = self.view.pages.rect(0)
+            self.assertEqual(self.view.horizontalScrollBar().maximum(), 0)
+            self.assertAlmostEqual(left, (self.view.viewport().width() - width) / 2)
+            self.assertLessEqual(abs(self.drift(point, pos)[1]), 2)
+
+    def test_button_zoom_still_keeps_the_top_edge(self):
+        self.zoom_to(1.5 * self.view.zoom)
+        before = self.view.pages.anchor(self.bar.value())
+        sideways = self.view.horizontalScrollBar().value()
+        self.view.zoom_by(1.25)
+        page, fraction = self.view.pages.anchor(self.bar.value())
+        self.assertEqual(page, before[0])
+        self.assertAlmostEqual(fraction, before[1], delta=.005)
+        self.assertEqual(self.view.horizontalScrollBar().value(), sideways)
 
     def test_touchpad_events_keep_default_scrolling(self):
         self.wheel(-120, phase=Qt.ScrollUpdate, pixel=QPoint(0, -40))

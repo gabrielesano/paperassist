@@ -5,7 +5,6 @@ before releasing it. Jobs return the same polling records to every kind of UI.
 """
 
 import copy
-import gc
 import sys
 import threading
 import uuid
@@ -14,7 +13,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from paperassist.library import Library
-from paperassist.native.platform import trim_heap
 from paperassist import inbox, location, metadata_refresh, ocr, paths, references, retrieval, settings
 
 
@@ -115,9 +113,9 @@ class Workspace:
                 job['error'] = str(error)
                 job['status'] = 'failed'
             finally:
+                # No gc.collect() here: it would destroy unreachable Qt objects outside the interface thread,
+                # which can crash the app. JobWatcher collects and trims there when the job ends.
                 self.slots.release()
-                gc.collect()
-                trim_heap()
         try:
             future = self.executor.submit(run)
         except Exception:

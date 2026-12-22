@@ -88,15 +88,13 @@ def note_rects(note, pdf):
 
 def capture_anchor(view, *, whole_document=False):
     pages = {}
-    lines = []
-    selection = view.all_text_lines() if whole_document else view.selected_lines()
-    for page, rect, text in selection:
-        lines.append(text)
+    selection = list(view.all_text_lines() if whole_document else view.selected_lines())
+    for page, rect, _ in selection:
         frame = view.doc.pdf.frame(page)
         a, b = frame.to_pdf(rect.x0, rect.y0), frame.to_pdf(rect.x1, rect.y1)
         pages.setdefault(page + 1, []).append([min(a[0], b[0]), min(a[1], b[1]),
                                                max(a[0], b[0]), max(a[1], b[1])])
-    quote = "\n".join(lines).strip()
+    quote = view.doc.flowing_text(selection, complete=whole_document or view.all_selected).strip()
     if not quote:
         return None
     return {"page": min(pages), "quote": quote,

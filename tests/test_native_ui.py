@@ -833,6 +833,34 @@ class WindowTests(QtTestCase):
         changed = [k for k, v in files().items() if before.get(k, v) != v]
         self.assertEqual(changed, [path])
 
+    def test_pages_come_back_with_unsaved_edits_after_the_render_process_dies(self):
+        hidden = self.open("recover-hidden")
+        tab = self.open("recover")
+        view = tab.main.view
+        self.highlight(tab.main)
+        self.pump(lambda: view.has_page(0))
+        annotations = view.doc.annotations(0)
+        shown, unshown = [], []
+        view.message.connect(shown.append)
+        hidden.main.view.message.connect(unshown.append)
+        view.cache.clear()  # nothing redraws these pixels until the view asks again
+
+        self.client.process.kill()
+        self.pump(lambda: shown and view.has_page(0))
+        self.assertEqual((shown, unshown), (["Page drawing stopped and was restarted."], []))
+        self.assertEqual(self.window.statusBar().currentMessage(), shown[0])
+        self.assertTrue(tab.main.modified)
+        self.assertEqual(view.doc.annotations(0), annotations)
+        self.assertTrue(view.save())
+        self.assertEqual(self.annotations(view.doc.source.path), 1)
+
+    def test_a_blank_page_that_cannot_be_drawn_says_so(self):
+        view = self.open("notice").main.view
+        view.cache.clear()
+        blank = view.viewport().grab().toImage()
+        with patch.object(self.client, "failure", return_value="This page could not be drawn."):
+            self.assertNotEqual(view.viewport().grab().toImage(), blank)
+
     def test_annotation_toolbar_palette_undo_and_exact_revision_rendering(self):
         from paperassist.native.annotation_bar import COLORS
         from PySide6.QtGui import QImage

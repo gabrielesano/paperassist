@@ -20,7 +20,7 @@ from .engine import HIGHLIGHT, Rect
 from .layout import MARGIN, PageCache, PageLayout
 from .platform import trim_heap
 from .positions import current_page
-from .theme import BOOKMARK_BORDER, BOOKMARK_RED, BOOKMARK_RED_HOVER, BOOKMARK_RED_INACTIVE
+from .theme import BOOKMARK_BORDER, BOOKMARK_RED, BOOKMARK_RED_HOVER, BOOKMARK_RED_INACTIVE, MUTED
 
 CACHE_BYTES = 120 * 1024 * 1024  # about five fit-width pages at 1.5x HiDPI
 ZOOM_RANGE = (0.2, 4.0)
@@ -61,7 +61,9 @@ class PdfView(QAbstractScrollArea):
             sha256=getattr(doc.source, "sha256", None),
         )
         client.page_ready.connect(self._page_ready)
+        client.drawing_changed.connect(self._drawing_changed)
         self.zoom, self.fit = 1.0, True
+        self._held = None  # (state it left, (page, x, y) under the cursor) of the last Ctrl+wheel step
         self.cache = PageCache(CACHE_BYTES)  # page -> (scale, render id, QPixmap, highlights_visible)
         self.render_seconds = deque(maxlen=256)  # worker-side time of recent pages this view received
         self.locked = False  # another view of this PDF has unsaved edits
@@ -198,12 +200,28 @@ class PdfView(QAbstractScrollArea):
         top = self._scroll_top()
         return self.pages.visible(top - margin, top + self.viewport().height() + margin)
 
-    def _set_zoom(self, zoom, fit=False):
-        page, fraction = self.pages.anchor(self._scroll_top())
+    def _set_zoom(self, zoom, fit=False, *, hold=None):
+        """Keep the top edge in place, or the point of the page under the viewport position `hold`."""
+        if hold is None:
+            page, fraction = self.pages.anchor(self._scroll_top())
+        else:
+            # Scrollbars hold whole pixels and stop at their range. While the cursor rests, keep the point
+            # of the first wheel step: read back after every step, it would drift away.
+            held = self._held
+            point = held[1] if held and held[0] == self._zoom_state(hold) else self._locate(hold)
         self.zoom, self.fit = max(ZOOM_RANGE[0], min(zoom, ZOOM_RANGE[1])), fit
         self._relayout()
-        self.verticalScrollBar().setValue(int(self.pages.top_of(page, fraction)))
+        if hold is None:
+            self.verticalScrollBar().setValue(int(self.pages.top_of(page, fraction)))
+        else:
+            x, y = self.pages.to_content(*point)
+            self.horizontalScrollBar().setValue(round(x - hold.x()))
+            self.verticalScrollBar().setValue(round(y - hold.y()))
+            self._held = self._zoom_state(hold), point
         self._after_move()
+
+    def _zoom_state(self, pos):
+        return pos, self.zoom, self.horizontalScrollBar().value(), self._scroll_top()
 
     def zoom_by(self, factor):
         self._set_zoom(self.zoom * factor)
@@ -392,11 +410,20 @@ class PdfView(QAbstractScrollArea):
     def _page_ready(self, doc_id, page, scale, width, height, rgb, seconds):
         if doc_id != self.doc_id or not self.isVisible() or self._render_plan().get(page) != scale:
             return  # late pixels for a view that was hidden meanwhile must not refill its cache
+        if self._fresh(page, scale):
+            return  # asked for again while it was being drawn: these are the same pixels
         pixmap = QPixmap.fromImage(QImage(rgb, width, height, width * 3, QImage.Format_RGB888))
         pixmap.setDevicePixelRatio(self.devicePixelRatioF())
         self.cache.put(page, (scale, doc_id, pixmap, self.highlights_visible), width * height * 4,
                        protected=self.visible_pages())
         self.render_seconds.append(seconds)
+        self.viewport().update()
+
+    def _drawing_changed(self, process_lost):
+        if process_lost:
+            if self.isVisible():
+                self.message.emit(self.client.failure(self.doc_id) or "Page drawing stopped and was restarted.")
+            self._want()
         self.viewport().update()
 
     def has_page(self, page):
@@ -436,6 +463,7 @@ class PdfView(QAbstractScrollArea):
 
     def reload(self):
         self._visible_selection.clear()
+        self._held = None
         self.doc.reload()
         self.refresh_render(preserve_citations=False)
         self.viewport().update()
@@ -484,7 +512,8 @@ class PdfView(QAbstractScrollArea):
     def wheelEvent(self, event):
         notches = event.angleDelta().y() / 120
         if event.modifiers() & Qt.ControlModifier:
-            self.zoom_by(1.1 if event.angleDelta().y() > 0 else 1 / 1.1)
+            if notches:  # touchpads send many small steps; a purely horizontal one must not zoom
+                self._set_zoom(self.zoom * 1.1 ** notches, hold=event.position())
         elif event.modifiers() == Qt.NoModifier and event.phase() == Qt.NoScrollPhase and notches:
             self._glide_by(-notches * QApplication.wheelScrollLines() * WHEEL_LINE_PX)
             event.accept()
@@ -593,6 +622,11 @@ class PdfView(QAbstractScrollArea):
                 self.first_paint = self.first_paint or time.perf_counter()
             else:
                 painter.fillRect(box, Qt.white)
+                if notice := self.client.failure(self.doc_id, page):
+                    # Centered in the part on screen, so a zoomed page still shows it.
+                    shown = box.intersected(QRectF(self.viewport().rect())).adjusted(16, 0, -16, 0)
+                    painter.setPen(QColor(MUTED))
+                    painter.drawText(shown, Qt.AlignCenter | Qt.TextWordWrap, notice)
             painter.setPen(PAGE_BORDER)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(box.adjusted(-0.5, -0.5, 0.5, 0.5))
@@ -1178,28 +1212,24 @@ class PdfView(QAbstractScrollArea):
         return self.all_text_lines() if self.all_selected else self.selection_lines
 
     def selected_text(self):
-        return "\n".join(text for _, _, text in self.selected_lines())
+        return self.doc.flowing_text(self.selected_lines(), complete=self.all_selected)
 
     def copy(self):
         if text := self.selected_text():
             QGuiApplication.clipboard().setText(text)
 
     def copy_with_source(self):
-        lines = []
-        first = last = None
-        for page, _, text in self.selected_lines():
-            if first is None:
-                first = page + 1
-            last = page + 1
-            lines.append(text)
+        lines = list(self.selected_lines())
         if lines:
+            first, last = lines[0][0] + 1, lines[-1][0] + 1
             pages = f"PDF p. {first}" if first == last else f"PDF pp. {first}–{last}"
             try:
                 source = self.doc.source.citation(pages)
             except (OSError, KeyError, sqlite3.Error) as error:
                 self.message.emit(f"Could not copy the source: {error}")
                 return
-            QGuiApplication.clipboard().setText("\n".join(lines) + "\n\n" + source)
+            text = self.doc.flowing_text(lines, complete=self.all_selected)
+            QGuiApplication.clipboard().setText(text + "\n\n" + source)
 
     def highlight_selection(self):
         if self.read_only:

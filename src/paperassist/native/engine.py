@@ -291,6 +291,12 @@ class Pdf:
             return ocr.sidecar_words(self.ocr_cache_dir, self.sha256, number, self.sizes[number])
         return words
 
+    @pdf_locked
+    def raw_text(self, number):
+        """One page as plain text: far cheaper than words() when positions are not needed."""
+        with closing(self._doc[number]) as page, closing(page.get_textpage()) as text_page:
+            return text_page.get_text_range()
+
     def _dest_target(self, dest, *, clamp_top=False):
         target = raw.FPDFDest_GetDestPageIndex(self._doc, dest)
         if not 0 <= target < len(self.sizes):

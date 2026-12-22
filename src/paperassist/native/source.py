@@ -1,8 +1,9 @@
 """Where a document comes from and where its edits go."""
-import os
 import shutil
 from pathlib import Path
 from typing import Protocol
+
+from paperassist import paths
 
 from .engine import Pdf
 
@@ -48,11 +49,8 @@ class FileSource:
         try:
             with open(temporary, "wb") as out:
                 pdf.write(out)
-                out.flush()
-                os.fsync(out.fileno())  # the bytes must be on disk before the name points to them
             shutil.copymode(self.path, temporary)  # a replaced file keeps the permissions the user gave it
-            os.replace(temporary, self.path)
-            _sync_directory(self.path.parent)
+            paths.publish(temporary, self.path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -68,6 +66,7 @@ class LibrarySource:
         self.ocr_cache_dir = self.library.data_dir / "cache" / "ocr"
         # The document, not a revision, is the identity: every view of it shares one save authority.
         self.key = f"library:{self.document_id}"
+        self.instead = None  # (damaged revision, older version) once the user accepts the older one
 
     def citation(self, pages):
         doc = self.library.get_document(self.document_id)
@@ -81,7 +80,7 @@ class LibrarySource:
 
     def open(self):
         """Read the newest revision; a view that reloads after another view saved gets that one."""
-        data, revision = self.library.read_pdf(self.document_id)
+        data, revision = self.library.read_pdf(self.document_id, instead=self.instead)
         pdf = Pdf(data, sha256=self.sha256, ocr_cache_dir=self.ocr_cache_dir)
         self.revision = revision
         return pdf
@@ -94,14 +93,3 @@ class LibrarySource:
                 raise RuntimeError("This paper was saved again since you opened it, so your changes were not "
                                    "written. They stay open here; reopen the paper to see the newer version.") from None
             raise RuntimeError(f"The library rejected the PDF: {error}") from None
-
-
-def _sync_directory(directory):
-    """Make the rename itself durable. Windows cannot open directories, and there os.replace is enough."""
-    if os.name == "nt":
-        return
-    descriptor = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)

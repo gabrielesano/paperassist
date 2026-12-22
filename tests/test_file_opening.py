@@ -121,6 +121,20 @@ class ManagedOpeningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not match its managed original'):
             self.library.save_pdf(document_id, revision.read_bytes(), 1)
 
+    def test_a_damaged_revision_does_not_keep_the_paper_from_being_opened(self):
+        document_id = self.library.open_file(self.path)['id']
+        self.library.save_pdf(document_id, self.path.read_bytes() + b'\n%annotations', 0)
+        revision = self.library.get_path(document_id)
+        original = self.library.get_path(document_id, False)
+        revision.write_bytes(b'')
+        self.assertEqual(self.library.open_file(self.path)['id'], document_id)
+        self.assertEqual(self.library.open_file(original)['id'], document_id)
+        with self.assertRaisesRegex(ValueError, 'revision has changed'):
+            self.library.open_file(revision)
+        original.write_bytes(b'')  # now no version is readable
+        with self.assertRaisesRegex(ValueError, 'revision has changed'):
+            self.library.open_file(self.path)
+
     def test_opening_rejects_folders_missing_and_non_pdf_files(self):
         for path in (self.root, self.root / 'missing.pdf', self.root / 'note.txt'):
             if path.suffix == '.txt':

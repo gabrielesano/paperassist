@@ -151,6 +151,9 @@ class OcrReaderEndToEndTests(QtTestCase):
         self.workspace = Workspace(self.dir / "workspace")
         self.addCleanup(self.workspace.close)
         self.window = MainWindow(self.client, self.workspace)
+        # The open-access offer appears when the references are ready, at a load-dependent moment,
+        # and takes the keyboard from the window whose shortcuts are tested here.
+        self.window.acquisition.main_opened = lambda document_id: None
         self.window.resize(1200, 800)
         self.window.show()
         self.window.activateWindow()
@@ -198,6 +201,7 @@ class OcrReaderEndToEndTests(QtTestCase):
         view._context_menu.close()
 
         # Ctrl+F on unscanned PDF yields 0 hits and reveals FindBar's OCR scan button.
+        self.pump(lambda: QApplication.activeWindow() == self.window)  # window shortcuts are ignored until then
         QTest.keyClick(view, Qt.Key_F, Qt.ControlModifier)
         self.pump(lambda: find_bar.isVisible())
         self.assertFalse(find_bar.ocr_button.isVisible())

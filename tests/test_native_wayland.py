@@ -111,6 +111,7 @@ E2E_RUNNER_SCRIPT = r"""
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QLoggingCategory, Qt, QTimer, qCWarning
@@ -129,6 +130,18 @@ from paperassist.native.sources_dialog import SourcesDialog
 from paperassist.native.window import MainWindow
 from paperassist.native.worker import RenderClient
 from paperassist.workspace import Workspace
+
+def wait_for(condition, message):
+    # The compositor hands keyboard focus to a window asynchronously: no fixed pause is enough on a busy machine.
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, message
+        QTest.qWait(10)
+
+def wait_until_active(window):
+    # Not isActiveWindow(): that is already true while a child dialog, even a closed one, still has the
+    # keyboard, and window shortcuts are ignored until the compositor hands it back.
+    wait_for(lambda: QApplication.activeWindow() == window, "Window must become active")
 
 def simulate_typing(widget, text):
     for ch in text:
@@ -163,8 +176,7 @@ def main():
     try:
         window = MainWindow(client, workspace)
         window.show()
-        for _ in range(10):
-            QApplication.processEvents()
+        wait_until_active(window)
         window.open_source(FileSource(pdf_path))
         for _ in range(10):
             QApplication.processEvents()
@@ -297,10 +309,9 @@ def main():
             QApplication.processEvents()
 
         # 10. Document keyboard navigation
+        wait_until_active(window)
         view.setFocus()
-        for _ in range(5):
-            QApplication.processEvents()
-        assert view.hasFocus(), "View must regain focus"
+        wait_for(view.hasFocus, "View must regain focus")
         QTest.keyClick(window, Qt.Key_J)
         for _ in range(5):
             QApplication.processEvents()
@@ -346,9 +357,10 @@ class WaylandCompositorEndToEndTests(unittest.TestCase):
     def setUp(self):
         if not self.compositor:
             self.skipTest("No headless Wayland compositor (mutter/weston) found on system")
-        self.tmp_script = Path(tempfile.gettempdir()) / "wayland_e2e_runner.py"
+        folder = tempfile.TemporaryDirectory(prefix="wayland-e2e-")  # private: runs may overlap
+        self.addCleanup(folder.cleanup)
+        self.tmp_script = Path(folder.name) / "wayland_e2e_runner.py"
         self.tmp_script.write_text(E2E_RUNNER_SCRIPT, encoding="utf-8")
-        self.addCleanup(lambda: self.tmp_script.unlink(missing_ok=True))
         self.fixtures_pdf = Path(__file__).parent / "fixtures" / "pdfjs-annotations.pdf"
 
     def _run_under_wayland(self, install_filter=True):
@@ -357,6 +369,7 @@ class WaylandCompositorEndToEndTests(unittest.TestCase):
         env = {
             **os.environ,
             "XDG_RUNTIME_DIR": xdg_runtime,
+            "XDG_CONFIG_HOME": xdg_runtime,  # the developer's own preferences must not steer the window
             "XDG_CURRENT_DESKTOP": "",
             "NO_AT_BRIDGE": "1",
             "QT_NO_PORTAL": "1",

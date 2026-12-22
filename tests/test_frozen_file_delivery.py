@@ -61,11 +61,13 @@ class FrozenFileDeliveryTests(unittest.TestCase):
                     self.assertTrue(all(row[2] == 0 for row in rows))
                     self.assertEqual({row[1] for row in rows}, {hashlib.sha256(path.read_bytes()).hexdigest()
                                                                for path in (first, second)})
-                    deadline = time.monotonic() + 10
-                    while owner.poll() is None and time.monotonic() < deadline:
-                        owner.terminate()  # The close guard may wait for an accepted import to finish.
+                    # The close guard refuses while an import is still running, so ask again. Allow far more
+                    # than a shutdown takes: once the app restores the default handler, SIGTERM kills it.
+                    for _ in range(6):
+                        owner.terminate()
                         try:
-                            owner.wait(timeout=.3)
+                            owner.wait(timeout=5)
+                            break
                         except subprocess.TimeoutExpired:
                             pass
                     self.assertEqual(owner.poll(), 0)

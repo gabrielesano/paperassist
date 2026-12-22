@@ -14,9 +14,10 @@ from paperassist.library import Library, manual_fields, safe_filename
 from paperassist.metadata import PARSER_VERSION
 
 
-def pdf():
+def pdf(width=72):
+    """A blank page; each width makes a different PDF."""
     writer = PdfWriter()
-    writer.add_blank_page(width=72, height=72)
+    writer.add_blank_page(width=width, height=72)
     stream = io.BytesIO()
     writer.write(stream)
     return stream.getvalue()
@@ -213,6 +214,40 @@ class LibraryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WordSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.library = Library(Path(self.tmp.name) / 'library')
+        self.addCleanup(self.library.close)
+        self.loops, self.sun = (
+            self.library.import_stream(io.BytesIO(pdf(width)), f'{width}.pdf')['id'] for width in (80, 90))
+        confirm(self.library, self.loops, 'verified', title='Coronal loops II', authors='Fabio Reale, Paola Testa',
+                year=2016)
+        confirm(self.library, self.sun, 'verified', title='The "quiet" Sun', authors='Zoë Li', year=2016)
+
+    def found(self, query):
+        full, light = ([item['id'] for item in self.library.list_documents(query, lightweight=lightweight)]
+                       for lightweight in (False, True))
+        self.assertEqual(full, light)
+        return full
+
+    def test_every_word_must_match_in_any_order(self):
+        for query in ('reale 2016', 'reale loops', 'LOOPS testa Reale', '2016  coron test', 'II', 'ii reale'):
+            with self.subTest(query=query):
+                self.assertEqual(self.found(query), [self.loops])
+        for query in ('reale nomatch', 'reale zz', 'loops quiet'):
+            with self.subTest(query=query):
+                self.assertEqual(self.found(query), [])
+        self.assertEqual(self.found('2016'), [self.loops, self.sun])
+        self.assertEqual(self.found('   '), [self.loops, self.sun])
+
+    def test_quotes_and_short_non_ascii_words_are_plain_text(self):
+        for query in ('"quiet" sun', 'quiet" 2016', '"', 'ZOË LI', 'Ë'):
+            with self.subTest(query=query):
+                self.assertEqual(self.found(query), [self.sun])
 
 
 class VerifiedMetadataTests(unittest.TestCase):
@@ -917,6 +952,21 @@ class ExportPdfTests(unittest.TestCase):
         out_original = self.library.export_pdf(doc['id'], self.export_dir / 'original.pdf', annotated=False)
         self.assertEqual(out_original.read_bytes(), self.payload)
         self.assertEqual(list(self.export_dir.glob('*.part')), [])
+
+    def test_export_transform_changes_the_copy_only_and_a_failure_writes_nothing(self):
+        doc = self.library.import_stream(io.BytesIO(self.payload), 'paper.pdf')
+        target = self.library.export_pdf(doc['id'], self.export_dir / 'copy.pdf',
+                                         transform=lambda data: data + b'\n% extra\n')
+        self.assertEqual(target.read_bytes(), self.payload + b'\n% extra\n')
+        self.assertEqual(self.library.read_pdf(doc['id'])[0], self.payload)
+
+        def broken(data):
+            raise RuntimeError('cannot write')
+
+        with self.assertRaisesRegex(RuntimeError, 'cannot write'):
+            self.library.export_pdf(doc['id'], target, transform=broken)
+        self.assertEqual(target.read_bytes(), self.payload + b'\n% extra\n')
+        self.assertEqual([path.name for path in self.export_dir.iterdir()], ['copy.pdf'])
 
     def test_export_pdf_rejects_targets_inside_library_or_invalid_paths(self):
         doc = self.library.import_stream(io.BytesIO(self.payload), 'paper.pdf')

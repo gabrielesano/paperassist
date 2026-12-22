@@ -42,6 +42,7 @@ The toolbar provides zoom, drawing, text highlighting, and comments. Annotation
 and Save controls target the clearly indicated active document. Main page, find
 and zoom controls always target the main paper; the quick-view header has its own
 page, find and zoom controls. Navigation shortcuts operate on the active pane.
+Ctrl+wheel zooms around the pointer.
 Changing a zoom label must not shift neighboring controls, and page controls
 must remain compact rather than stretching to fill the toolbar.
 The outline belongs to the main paper
@@ -78,6 +79,8 @@ and reopen. Notes created without a selection remain page comments. The composer
 stays in the right Comments panel, keeping the document visible. Every saved
 phrase comment leaves a persistent red dashed outline without fill, including
 when the sidebar is closed. Zoom, reopening and deletion update these indicators.
+Copied text and comment quotes are running text: undo line breaks and hyphenation that
+only come from typesetting, and keep the breaks of paragraphs, equations and table rows.
 
 ## Opening and acquiring references
 
@@ -151,9 +154,11 @@ Online metadata enrichment is optional. Compare candidates against available
 evidence rather than accepting the first search result or merging on title
 similarity. Scans and unidentified papers remain visible with editable metadata;
 OCR is not required for import. A metadata failure differs from a file failure.
-The library needs basic title/author/year/identifier/status filtering.
-Column headers sort title, authors, year and metadata status in either direction;
-unknown years stay last. Preserve the chosen order and selection on list refresh.
+The library needs basic title/author/year/identifier/status filtering. Every word of a
+search must match, in any order.
+Column headers sort title, authors, year, metadata status and date added in either
+direction; unknown years stay last, and dates start with the newest papers. Preserve
+the chosen order and selection on list refresh.
 Allow selecting multiple papers and explicitly refreshing their metadata or the
 entire library, including papers hidden by a search. Run refreshes in cancellable
 background jobs with progress and per-paper failures. Jobs keep running when a
@@ -198,6 +203,10 @@ Changing the preference affects new openings only. Existing views retain their
 concrete file ID. Check local existence/readability before reuse; changed bytes
 are new content, not a silent hash update on the previous record.
 
+A file ID belongs to one exact PDF for good. Saved links may still mention a removed
+paper, so its ID is never given to different content; importing the same PDF again
+restores it.
+
 A citation-event key is scoped to its source PDF. Reconcile text/link detections
 before assigning it; page or text alone is not unique. Count distinct events per
 verified target work in that source. Reanalysis replaces occurrences atomically
@@ -208,14 +217,20 @@ and preserves explicit manual associations.
 Keep immutable originals separate from working annotated PDFs and per-view state.
 Ink and highlights are standard PDF annotations that survive closing and reopening
 and stay readable by other viewers, including those written by the web reader; custom
-comments may use a sidecar database model. Test the actual round trip before relying
+comments may use a sidecar database model. Exporting a paper that has comments asks
+whether to include them, because they may be private; the exported copy then carries
+them as standard PDF annotations, and the library does not change.
+Test the actual round trip before relying
 on editor internals. A single save authority/revision check must prevent two views
 of one PDF from overwriting each other's edits. Failed saves must be visible.
 PDF writes require explicit Save or Ctrl/Cmd+S. Timers, close, navigation, preview,
 and tab promotion must never save implicitly. Display the current save state.
 Closing or replacing a modified pane offers Save, Discard and Cancel; cancellation
 keeps the reader and edits. Collect decisions before closing a multi-pane tab.
-A failed save keeps the unsaved state and requires an explicit retry. Quitting
+A failed save keeps the unsaved state and requires an explicit retry. Saved bytes reach
+the disk before the catalog refers to them. When the last saved revision is missing or
+damaged, never substitute another one silently: offer the newest intact older version,
+keep the damaged file, and write the next Save as a new revision. Quitting
 the application warns about pending work. Read-only previews may show the last saved version
 of an open modified PDF, clearly labeled; its editable tab retains unsaved edits.
 
@@ -252,7 +267,9 @@ Python and SQLite handle library data and retrieval. The interface is a native
 desktop application: Qt Widgets through PySide6, with PDFium through pypdfium2 for
 rendering, text, search and links, and pypdf for annotation writing. It calls the Python library modules
 directly, without an HTTP layer. Pages render in a separate process so the interface
-stays responsive, and only pages near the visible area keep their pixels. Unsaved
+stays responsive, and only pages near the visible area keep their pixels. If that
+process dies it is restarted and the open papers are redrawn; a page that crashes it
+twice stays blank with a notice. Unsaved
 annotation revisions stay in memory and are rendered from their actual PDF bytes;
 only explicit Save publishes those bytes atomically. PDFium binaries are supplied
 by pypdfium2's third-party builds. See the measured decision in

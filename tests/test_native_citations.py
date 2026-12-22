@@ -475,7 +475,7 @@ class CitationPanelTests(QtTestCase):
             source = FileSource(make_pdf(Path(folder) / "paper.pdf", rotate=90))
             doc = PdfDocument(source)
             self.addCleanup(doc.close)
-            view = PdfView(doc, Mock())
+            view = PdfView(doc, Mock(**{"failure.return_value": ""}))
             self.addCleanup(self.delete, view)
             view.resize(500, 400)
             view.show()

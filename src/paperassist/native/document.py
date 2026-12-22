@@ -5,12 +5,32 @@ is the only writer of the file, on explicit save. It works on the plain data of
 engine.py: coordinates are what the user sees, in PDF points.
 """
 from enum import Enum
+from itertools import groupby
+from operator import itemgetter
 import re
 import time
+import unicodedata
 
 from .engine import Rect, _PDF_LOCK
 
 _LINE_NUMBER = re.compile(r"^[0-9]{1,5}$")
+
+# Copied text must tell the breaks that are only typesetting from the real ones. These thresholds were
+# measured on real papers; h is the height of a line, the smaller one when two are compared.
+_PROSE_WORD = re.compile(r"[^\W\d_]{3,}")
+PROSE_WORDS = 3          # fewer words of three letters: an equation, a table row, a label
+TALLER = 2               # a line more than this many times taller than the other is not its continuation
+PITCH = (0.5, 2.1)       # h between the centres of consecutive lines of one block
+SHIFT = 6                # h between the left edges of one block, at most
+INDENT = (0.6, 4)        # h of the first line of a new paragraph
+SLACK = 1                # h a line may stop short of the column beyond where the next word would end
+WORD_SPACE = 0.2         # h of a visible gap between two pieces of one printed row
+COLUMN_NEIGHBOURS = 8    # rows above and below that show how wide the column is
+SEARCH_PAGES = 40        # pages read to learn whether a hyphenated word is also printed unbroken
+SEARCH_SECONDS = 0.15    # some pages are drawings that take seconds to read, and Copy must feel immediate
+_HYPHENS = ("-", "\u2010")
+_DASHES = (*_HYPHENS, "\u2013")
+_BULLETS = ("\u2022", "\u2023", "\u25e6", "\u25aa")
 
 
 class SaveState(Enum):
@@ -155,6 +175,117 @@ def detect_margin_line_numbers(words, page_width):
         if chain:
             ignored.update(c[0] for c in chain)
     return ignored
+
+
+def _same_row(a, b):
+    """What joins b to a when PDFium split one printed row (often at a superscript); None for another row."""
+    h = min(a.height, b.height)
+    if min(a.y1, b.y1) - max(a.y0, b.y0) <= h / 2 or not -h < b.x0 - a.x1 < h:
+        return None
+    return " " if b.x0 - a.x1 > WORD_SPACE * h else ""
+
+
+def printed_rows(lines):
+    """The (rect, text) printed rows of one page's lines, and (row index, joint) for every line."""
+    rows, places = [], []
+    for _, rect, text in lines:
+        joint = _same_row(rows[-1][0], rect) if rows else None
+        if joint is None:
+            rows.append((rect, text))
+        else:
+            rows[-1] = (rows[-1][0].union(rect), rows[-1][1] + joint + text)
+        places.append((len(rows) - 1, joint))
+    return rows, places
+
+
+def _is_prose(text):
+    return len(_PROSE_WORD.findall(text)) >= PROSE_WORDS
+
+
+def _ends_sentence(text):
+    return text.rstrip("\u201d\u2019\")]").endswith((".", ":", "?", "!"))
+
+
+def _ends_mid_word(left, right):
+    """Whether left stops at the hyphen of a word that right goes on with."""
+    return left.endswith(_HYPHENS) and left[-2:-1].isalpha() and right[:1].islower()
+
+
+def _compounds(text):
+    """The adjacent pairs of the hyphenated words in a text: "state-of-the" gives state-of and of-the."""
+    text = unicodedata.normalize("NFKC", text).lower().replace("\u2010", "-")
+    for compound in re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)+", text):
+        parts = compound.split("-")
+        yield from map("-".join, zip(parts, parts[1:]))
+
+
+def _runs_on(above, below):
+    """A sentence that visibly goes on: the only evidence there is across columns and pages."""
+    (a, left), (b, right) = above, below
+    return (max(a.height, b.height) <= TALLER * min(a.height, b.height) and _is_prose(left) and _is_prose(right)
+            and right[:1].islower() and not _ends_sentence(left))
+
+
+def _column_edge(rows, index):
+    """Right edge of the column around a row: the widest of its neighbours that start about where it does."""
+    left, top, edge, bottom = rows[index][0]
+    h = bottom - top
+    above = rows[max(0, index - COLUMN_NEIGHBOURS):index][::-1]
+    for step, neighbours in ((-1, above), (1, rows[index + 1:index + 1 + COLUMN_NEIGHBOURS])):
+        previous_top, previous_bottom = top, bottom
+        for (x0, y0, x1, y1), _ in neighbours:
+            gap = y0 - previous_bottom if step > 0 else previous_top - y1
+            if not (-3 * h <= x0 - left <= 3 * h and -h < gap < 1.5 * h):
+                break
+            if x1 > edge:
+                edge = x1
+            previous_top, previous_bottom = y0, y1
+    return edge
+
+
+def is_wrapped(rows, index):
+    """Whether the break after rows[index], among the printed rows of a page, is only typesetting."""
+    (a, left), (b, right) = rows[index], rows[index + 1]
+    h, tallest = sorted((a.height, b.height))
+    if tallest > TALLER * h or not (_is_prose(left) or _is_prose(right)) or right.startswith(_BULLETS):
+        return False
+    pitch = (b.y0 + b.y1 - a.y0 - a.y1) / 2
+    if not PITCH[0] * h < pitch < PITCH[1] * h or abs(b.x0 - a.x0) >= SHIFT * h:
+        return b.y1 < a.y0 and _runs_on(rows[index], rows[index + 1])  # on to the top of the next column
+    if _ends_mid_word(left, right):
+        return True  # no line stops on purpose, and no paragraph starts, in the middle of a word
+    if INDENT[0] * h <= b.x0 - a.x0 <= INDENT[1] * h and _ends_sentence(left):
+        return False  # a new paragraph; in mid-sentence it is a hanging indent, as in reference lists
+    next_word = b.width * len(right.split(" ", 1)[0]) / max(1, len(right))
+    # Were there room for the next word, the line would have ended on purpose.
+    return a.x1 + next_word + 0.25 * h >= _column_edge(rows, index) - SLACK * h
+
+
+def _separator(before, after):
+    """What stands between two selected lines, each placed as (page, line index, rows, places).
+
+    None means a typesetting break, where the caller still has to deal with a hyphen.
+    """
+    if before is None or after is None:
+        return "\n"
+    page, line, rows, places = before
+    next_page, next_line, next_rows, next_places = after
+    if page == next_page and line == next_line:
+        return " "  # a selection may band in two what is one line of the whole page
+    if page == next_page and next_line == line + 1:
+        row, joint = next_places[next_line]
+        if joint is not None:
+            return joint
+        return None if is_wrapped(rows, row - 1) else "\n"
+    if next_page == page + 1 and line == len(places) - 1 and next_line == 0:
+        return None if _runs_on(rows[-1], next_rows[0]) else "\n"
+    return "\n"
+
+
+def _part_of(rect, text, line):
+    _, whole, words = line
+    return (rect.x0 >= whole.x0 - .01 and rect.y0 >= whole.y0 - .01 and rect.x1 <= whole.x1 + .01
+            and rect.y1 <= whole.y1 + .01 and text in words)
 
 
 class PdfDocument:
@@ -323,6 +454,56 @@ class PdfDocument:
                     continue
             bands.append((w[5], rect, [w[4]]))
         return [(page, rect, " ".join(texts)) for _, rect, texts in bands]
+
+    def flowing_text(self, lines, *, complete=False):
+        """Selected lines as running text: typesetting breaks become spaces and hyphenation is undone.
+
+        Whether a break is real is decided on the whole lines of the page, because a selection usually
+        starts and ends inside one. complete=True says that these already are all the lines of their pages.
+        """
+        pieces, broken, wholes, before = [], {}, {}, None  # broken: piece index -> hyphenated word
+        for page, selected in groupby(lines, key=itemgetter(0)):
+            selected = list(selected)
+            whole = wholes[page] = selected if complete else self.page_selection(page)
+            rows, places = printed_rows(whole)
+            line = 0
+            for position, (_, rect, text) in enumerate(selected):
+                found = position if complete else next(
+                    (i for i in range(line, len(whole)) if _part_of(rect, text, whole[i])), None)
+                line = line if found is None else found
+                place = None if found is None else (page, found, rows, places)
+                if pieces:
+                    separator = _separator(before, place)
+                    if separator is None:
+                        left = pieces[-1]
+                        attached = left.endswith(_DASHES) and left[-2:-1].strip()
+                        separator = "" if attached else " "
+                        # "particle-/in-cell": a hyphen further on in the word shows that it is a compound.
+                        if _ends_mid_word(left, text) and not re.match(r"[^\W\d_]+[-\u2010][^\W\d_]", text):
+                            broken[len(pieces) - 1] = "-".join((re.search(r"[^\W\d_]+$", left[:-1])[0],
+                                                                re.match(r"[^\W\d_]+", text)[0])).lower()
+                    pieces.append(separator)
+                pieces.append(text)
+                before = place
+        if broken:
+            printed = self._printed_compounds(set(broken.values()), wholes)
+            for index, word in broken.items():
+                if word not in printed:
+                    pieces[index] = pieces[index][:-1]
+        return "".join(pieces)
+
+    def _printed_compounds(self, words, wholes):
+        """Which of these "two-parts" words the paper prints unbroken: in the pages at hand, or nearby."""
+        found = words.intersection(_compounds(" ".join(text for lines in wholes.values() for _, _, text in lines)))
+        first, last = min(wholes), max(wholes)
+        others = sorted((page for page in range(len(self)) if page not in wholes),
+                        key=lambda page: max(first - page, page - last))
+        deadline = time.monotonic() + SEARCH_SECONDS
+        for page in others[:SEARCH_PAGES]:
+            if found == words or time.monotonic() > deadline:
+                break
+            found |= words.intersection(_compounds(self.pdf.raw_text(page)))
+        return found
 
     def search(self, text):
         return self.pdf.search(text)

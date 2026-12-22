@@ -103,9 +103,10 @@ class Pane(QFrame):
     split_changed = Signal()  # the tab stacked or unstacked its panes
 
     def __init__(self, source, client):
+        document = PdfDocument(source)  # this can fail, and then no half-built widget must be left behind
         super().__init__()
         self.setObjectName("pane")
-        self.view = PdfView(PdfDocument(source), client)
+        self.view = PdfView(document, client)
         self.find_bar = FindBar(self.view)
         self.quick, self.vertical = False, True  # vertical: the other pane sits above or below
         self.title_label = QLabel()

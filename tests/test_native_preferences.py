@@ -7,7 +7,7 @@ import weakref
 from pathlib import Path
 from unittest.mock import patch
 
-from support import QtTestCase, make_pdf, needs_qt, pdf_available
+from support import QtTestCase, make_pdf, needs_qt, pdf_available, pump
 
 if pdf_available:
     import paperassist
@@ -300,12 +300,14 @@ class NativePreferencesTests(QtTestCase):
         dialog.size_combo.setCurrentIndex(0)  # 80%
         self.pump()
         dialog.size_combo.setCurrentIndex(5)  # 150%
-        self.pump()
+        # On a busy machine a column's minimum size settles some event loop turns late: wait for it (not with
+        # self.pump, so that a lasting difference is reported by the comparison).
+        pump(lambda: snapshot() == at_150)
         self.assertEqual(snapshot(), at_150)
 
         # Returning to 100% restores the exact original fonts and widget sizes.
         dialog.size_combo.setCurrentIndex(2)  # 100%
-        self.pump()
+        pump(lambda: snapshot() == original)
         self.assertEqual(snapshot(), original)
         self.assertEqual(settings.preferences()["ui_zoom"], 1)
 

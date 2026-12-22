@@ -752,7 +752,7 @@ class WindowEditingTests(QtTestCase):
         end = self.point(view, 0, 480, 114)
         self.drag(view, [start, end])
         self.assertEqual(view.selected_text(),
-                         "right col line 0 text\nright col line 1 text\nright col line 2 text")
+                         "right col line 0 text right col line 1 text right col line 2 text")
         actions = self._open_context_menu(view, self.point(view, 0, 360, 96))
         self._click_menu_action(view, actions["Highlight"])
         highlights = [a for a in view.doc.annotations(0) if a["subtype"] == "highlight"]

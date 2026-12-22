@@ -178,6 +178,27 @@ def cleanup_window(window):
     flush_deletes()
 
 
+def destroy_windows(existing):
+    """Destroy what a test closed, and the main windows and panels it forgot.
+
+    No event loop runs between tests, so deleteLater alone keeps a window alive, and every later
+    style sheet application repolishes all of them: the suite slows down with each test.
+    """
+    from shiboken6 import isValid
+    from paperassist.native.window import MainWindow
+
+    flush_deletes()
+    for widget in qt_app().topLevelWidgets():
+        # Dialogs are listed too, and are gone once their window is: children are left to their parents.
+        if not isValid(widget) or widget in existing or widget.parentWidget():
+            continue
+        if isinstance(widget, MainWindow):
+            cleanup_window(widget)
+        elif type(widget).__module__.startswith("paperassist."):  # Qt's own helper widgets are left alone
+            widget.deleteLater()
+    flush_deletes()
+
+
 class QtTestCase(unittest.TestCase):
     """Shared Qt test base: process-wide QApplication & RenderClient, isolated config & temp dir."""
     use_client = True
@@ -197,6 +218,8 @@ class QtTestCase(unittest.TestCase):
         config.start()
         self.addCleanup(config.stop)
         self.addCleanup(lambda: apply_theme(self.app))
+        # Cleanups run in reverse: the windows are gone before the theme is applied again.
+        self.addCleanup(destroy_windows, set(self.app.topLevelWidgets()))
 
     def pump(self, until=None, seconds=0.15, timeout=10.0):
         ok = pump(until, seconds=seconds, timeout=timeout)

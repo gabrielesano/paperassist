@@ -7,17 +7,25 @@ It is started with multiprocessing's explicit "spawn" context and pipes. Unlike
 `sys.executable -m ...` this keeps working in a frozen app, where the executable is
 the app itself and `freeze_support()` routes the child to `serve`.
 
+A malformed page can crash PDFium, and the system may kill the process. The client
+then starts another one and opens the same documents under the same ids. A page is
+tried twice before it is left blank, and a process that keeps dying young, with no
+page or request to blame, is not started again.
+
 Protocol, parent to child: ("open", id, path_or_bytes[, inherit_from[, highlights[, ocr_cache_dir[, sha256]]]]),
 ("open_shm", id, shm_name, size[, inherit_from[, highlights[, ocr_cache_dir[, sha256]]]]), ("highlights", id, visible[, token]),
 ("close", id), ("want", id, jobs), ("search", id, request, term, first, direction),
 ("cancel_search", id), ("locate", req_id, id, ref) and ("quit",). A want list replaces the
 previous one for that document, most urgent first, so a fast scroll overtakes pages nobody
-looks at any more. Child to parent: ("page", id, page, scale, width, height, seconds)
-followed by raw RGB bytes, ("matches", id, request, page_hits, done, error),
+looks at any more. Child to parent: ("drawing", id, page) before rendering it, then
+("page", id, page, scale, width, height, seconds) followed by raw RGB bytes, or
+("failed", id, page) if rendering raised; ("matches", id, request, page_hits, done, error),
 ("citations", req_id, result, error), ("closed", id), or ("highlights_applied", id, token).
 """
+from collections import Counter
 import contextlib
 import ctypes
+from dataclasses import dataclass, field
 import gc
 import inspect
 import itertools
@@ -35,6 +43,12 @@ from .engine import Pdf
 from .platform import trim_heap
 
 IDLE_TRIM_SECONDS = 2
+PAGE_ATTEMPTS = 2  # one retry, because the system may simply have killed the process
+QUICK_DEATH_SECONDS = 10
+QUICK_DEATH_LIMIT = 3
+PAGE_FAILED = "This page could not be drawn."
+DRAWING_FAILED = "Pages cannot be drawn. Save your changes and restart PaperAssist."
+UNAVAILABLE = "Render process unavailable"
 _SHM_HAS_TRACK = "track" in inspect.signature(SharedMemory).parameters
 
 
@@ -56,6 +70,17 @@ def _close_shm(shm, *, unlink=False):
     if unlink:
         with contextlib.suppress(FileNotFoundError, OSError):
             shm.unlink()
+
+
+@dataclass
+class _Opened:
+    """What the client keeps to open a document again in a new process."""
+
+    source: str | bytes | int  # a path, pipe bytes, or the size of its shared-memory copy
+    highlights: bool
+    ocr_cache_dir: str | None
+    sha256: str | None
+    failures: Counter = field(default_factory=Counter)  # page -> attempts that did not draw it
 
 
 class WantQueue:
@@ -208,6 +233,8 @@ def serve(inbox, outbox):
                     document.close()
                 return
         with queue.cond:
+            if queue.commands:
+                continue  # a command sent before a want list must apply to the pages it asks for
             job = queue.next_job(docs)
         if job is None:
             if searches:
@@ -226,6 +253,7 @@ def serve(inbox, outbox):
                 trimmed = False
             continue
         doc_id, (page, scale) = job
+        outbox.send(("drawing", doc_id, page))  # names the page to blame if drawing it kills us
         start = time.perf_counter()
         try:
             rendered = docs[doc_id].render(page, scale, highlights=doc_highlights.get(doc_id, True))
@@ -235,6 +263,7 @@ def serve(inbox, outbox):
         with queue.cond:  # the UI may have replaced the list meanwhile
             queue.done(doc_id, (page, scale))
         if rendered is None:
+            outbox.send(("failed", doc_id, page))
             continue
         outbox.send(("page", doc_id, page, scale, rendered.width, rendered.height, seconds))
         outbox.send_bytes(rendered.rgb)  # raw bytes skip a pickling copy of ~20 MB
@@ -259,33 +288,41 @@ def _make_render_client():
 
     class RenderClient(QObject):
         page_ready = Signal(int, int, float, int, int, object, float)  # doc, page, scale, width, height, rgb, seconds
+        drawing_changed = Signal(bool)  # True: the process was lost, so ask again for missing pages
         _arrived = Signal(object)
 
         def __init__(self):
             super().__init__()
-            self.process, self._commands, self._results = start()
             self._ids = itertools.count(1)
+            self._docs = {}
             self._pending = {}
             self._searches = {}
             self._highlight_tokens = {}
             self._shm = {}
             self._shm_lock = threading.Lock()
+            self._drawing = None  # (doc id, page) the process is drawing now
+            self._quick_deaths, self._given_up, self._closing = 0, False, False
             self._arrived.connect(self._deliver)
-            threading.Thread(target=self._listen, daemon=True).start()
+            self._start()
 
-        def _listen(self):
+        def _start(self):
+            self.process, self._commands, self._results = start()
+            self._started = time.monotonic()
+            threading.Thread(target=self._listen, args=(self._results,), daemon=True).start()
+
+        def _listen(self, results):
             # recv blocks in a read that releases the GIL; the signal hops to the UI thread.
             while True:
                 try:
-                    message = self._results.recv()
+                    message = results.recv()
                     if message[0] == "page":
                         _, doc_id, page, scale, width, height, seconds = message
-                        self._arrived.emit(("page", doc_id, page, scale, width, height, self._results.recv_bytes(), seconds))
+                        self._arrived.emit(("page", doc_id, page, scale, width, height, results.recv_bytes(), seconds))
                     elif message[0] == "closed":
                         with self._shm_lock:
                             shm = self._shm.pop(message[1], None)
                         _close_shm(shm, unlink=True)
-                    elif message[0] in ("citations", "matches", "highlights_applied"):
+                    else:
                         self._arrived.emit(message)
                 except (EOFError, OSError):
                     with contextlib.suppress(RuntimeError):
@@ -293,10 +330,21 @@ def _make_render_client():
                     return
 
         def _deliver(self, message):
-            if message[0] == "page":
+            if message[0] == "drawing":
+                self._drawing = message[1:]
+            elif message[0] == "page":
+                self._drawing = None
+                if document := self._docs.get(message[1]):
+                    del document.failures[message[2]]
                 if message[1] in self._highlight_tokens:
                     return
                 self.page_ready.emit(*message[1:])
+            elif message[0] == "failed":
+                _, doc_id, page = message
+                self._drawing = None
+                if document := self._docs.get(doc_id):
+                    document.failures[page] = PAGE_ATTEMPTS  # an exception would only repeat itself
+                    self.drawing_changed.emit(False)
             elif message[0] == "highlights_applied":
                 _, doc_id, token = message
                 if self._highlight_tokens.get(doc_id) == token:
@@ -309,58 +357,101 @@ def _make_render_client():
                         del self._searches[doc_id]
                     pending[1](hits, done, error)
             elif message[0] == "disconnected":
-                self._highlight_tokens.clear()
-                pending, self._searches = self._searches, {}
-                for _, callback in pending.values():
-                    callback([], True, "Render process unavailable")
+                if not self._closing:
+                    self._recover()
             elif callback := self._pending.pop(message[1], None):
                 callback(message[2], message[3])
+
+        def _recover(self):
+            """Replace the dead process, so that a crash costs a redraw instead of the session."""
+            drawing, self._drawing = self._drawing, None
+            if drawing and (document := self._docs.get(drawing[0])):
+                document.failures[drawing[1]] += 1
+                self._quick_deaths = 0
+            elif (not self._searches and not self._pending  # one of these may have killed it, and is not repeated
+                  and time.monotonic() - self._started < QUICK_DEATH_SECONDS):
+                self._quick_deaths += 1
+            else:
+                self._quick_deaths = 0
+            self.process.join(1)
+            if self.process.is_alive():  # its pipe broke but it did not exit
+                self.process.kill()
+                self.process.join(1)
+            self._commands.close()
+            self._results.close()
+            with self._shm_lock:  # no "closed" answer will come for documents closed meanwhile
+                orphans = [self._shm.pop(doc_id) for doc_id in list(self._shm) if doc_id not in self._docs]
+            for shm in orphans:
+                _close_shm(shm, unlink=True)
+            self._highlight_tokens.clear()
+            searches, self._searches = self._searches, {}
+            pending, self._pending = self._pending, {}
+            self._given_up = self._quick_deaths >= QUICK_DEATH_LIMIT
+            if not self._given_up:
+                try:
+                    self._start()
+                except OSError:
+                    self._given_up = True
+                else:
+                    for doc_id in self._docs:
+                        self._send_open(doc_id)
+            # Not sent again: one of these requests may be what killed the process.
+            for _, callback in searches.values():
+                callback([], True, UNAVAILABLE)
+            for callback in pending.values():
+                callback(None, UNAVAILABLE)
+            self.drawing_changed.emit(True)
 
         def _send(self, *message):
             try:
                 self._commands.send(message)
                 return True
             except (BrokenPipeError, OSError):
-                return False  # the render process is gone; the pages stay as they are
+                return False  # the process is gone; _recover opens the documents again
 
-        def open(self, path, *, inherit_from=None, highlights=True, ocr_cache_dir=None, sha256=None):
-            doc_id = next(self._ids)
-            highlights = bool(highlights)
-            ocr_dir = str(ocr_cache_dir) if ocr_cache_dir else None
-            if isinstance(path, (bytes, bytearray, memoryview)) and len(path) > 0:
+        def _share(self, doc_id, data):
+            """Copy data to shared memory and return its size, or the bytes if that is not possible."""
+            if len(data) > 0:
                 shm = None
                 try:
-                    shm = SharedMemory(create=True, size=len(path))
-                    shm.buf[:len(path)] = path
+                    shm = SharedMemory(create=True, size=len(data))
+                    shm.buf[:len(data)] = data
                 except OSError:
                     _close_shm(shm, unlink=True)
-                    payload = bytes(path)
                 else:
                     with self._shm_lock:
                         self._shm[doc_id] = shm
-                    extra = (ocr_dir, sha256) if (ocr_dir is not None or sha256 is not None) else ()
-                    if not self._send("open_shm", doc_id, shm.name, len(path), inherit_from, highlights, *extra):
-                        with self._shm_lock:
-                            self._shm.pop(doc_id, None)
-                        _close_shm(shm, unlink=True)
-                    return doc_id
-            else:
-                payload = bytes(path) if isinstance(path, (bytes, bytearray, memoryview)) else str(path)
-            if ocr_dir is not None or sha256 is not None:
-                self._send("open", doc_id, payload, inherit_from, highlights, ocr_dir, sha256)
-            elif inherit_from is not None or not highlights:
-                self._send("open", doc_id, payload, inherit_from, highlights)
-            else:
-                self._send("open", doc_id, payload)
+                    return len(data)
+            return bytes(data)
+
+        def _send_open(self, doc_id, inherit_from=None):
+            document = self._docs[doc_id]
+            options = inherit_from, document.highlights, document.ocr_cache_dir, document.sha256
+            if not isinstance(document.source, int):
+                self._send("open", doc_id, document.source, *options)
+            elif shm := self._shm.get(doc_id):  # gone if the process could not open it
+                self._send("open_shm", doc_id, shm.name, document.source, *options)
+
+        def open(self, path, *, inherit_from=None, highlights=True, ocr_cache_dir=None, sha256=None):
+            doc_id = next(self._ids)
+            source = self._share(doc_id, path) if isinstance(path, (bytes, bytearray, memoryview)) else str(path)
+            document = _Opened(source, bool(highlights), str(ocr_cache_dir) if ocr_cache_dir else None, sha256)
+            if replaced := self._docs.get(inherit_from):
+                document.failures.update(replaced.failures)  # an edit must not bring a crashing page back
+            self._docs[doc_id] = document
+            self._send_open(doc_id, inherit_from)
             return doc_id
 
         def set_highlights(self, doc_id, visible):
+            if document := self._docs.get(doc_id):
+                document.highlights = bool(visible)
             token = next(self._ids)
             self._highlight_tokens[doc_id] = token
             if not self._send("highlights", doc_id, bool(visible), token):
                 self._highlight_tokens.pop(doc_id, None)
 
         def close(self, doc_id):
+            self._docs.pop(doc_id, None)
             self._searches.pop(doc_id, None)
             self._highlight_tokens.pop(doc_id, None)
             if not self._send("close", doc_id):
@@ -370,14 +461,23 @@ def _make_render_client():
 
         def want(self, doc_id, jobs):
             """Replace the queue of (page, scale) jobs for one document, most urgent first."""
+            if document := self._docs.get(doc_id):
+                jobs = [job for job in jobs if document.failures[job[0]] < PAGE_ATTEMPTS]
             self._send("want", doc_id, jobs)
+
+        def failure(self, doc_id, page=None):
+            """The notice for a page that will stay blank, or ""; without a page, only a general one."""
+            if self._given_up:
+                return DRAWING_FAILED
+            document = self._docs.get(doc_id)
+            return PAGE_FAILED if document and document.failures[page] >= PAGE_ATTEMPTS else ""
 
         def search(self, doc_id, term, page, direction, callback):
             request = next(self._ids)
             self._searches[doc_id] = request, callback
             if not self._send("search", doc_id, request, term, page, direction):
                 self._searches.pop(doc_id, None)
-                callback([], True, "Render process unavailable")
+                callback([], True, UNAVAILABLE)
 
         def cancel_search(self, doc_id):
             if self._searches.pop(doc_id, None):
@@ -388,9 +488,10 @@ def _make_render_client():
             self._pending[req_id] = callback
             if not self._send("locate", req_id, doc_id, ref):
                 self._pending.pop(req_id, None)
-                callback(None, "Render process unavailable")
+                callback(None, UNAVAILABLE)
 
         def shutdown(self):
+            self._closing = True
             self._send("quit")
             self.process.join(5)
             if self.process.is_alive():
