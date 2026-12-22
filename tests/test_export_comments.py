@@ -268,7 +268,7 @@ class ExportDialogTests(QtTestCase):
 
         def respond():
             box = QApplication.activeModalWidget()
-            seen.update(title=box.windowTitle(), text=box.text(), detail=box.informativeText(),
+            seen.update(text=box.text(), detail=box.informativeText(),  # macOS shows no title
                         buttons=sorted(b.text().replace("&", "") for b in box.buttons()),
                         default=box.defaultButton().text().replace("&", ""))
             act(box)
@@ -280,7 +280,7 @@ class ExportDialogTests(QtTestCase):
         answer, seen = self.answer(3, lambda box: QTest.keyClick(box.focusWidget() or box, Qt.Key_Return))
         self.assertIs(answer, False)
         self.assertEqual(seen, {
-            "title": "Export PDF", "text": "Include 3 comments in the exported PDF?",
+            "text": "Include 3 comments in the exported PDF?",
             "detail": "Other PDF readers will show them. Your library does not change.",
             "buttons": ["Cancel", "Include comments", "Without comments"], "default": "Without comments"})
         answer, seen = self.answer(1, lambda box: QTest.keyClick(box, Qt.Key_Escape))

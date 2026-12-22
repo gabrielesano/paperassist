@@ -31,6 +31,7 @@ import inspect
 import itertools
 import multiprocessing
 from multiprocessing import resource_tracker
+from multiprocessing.connection import wait
 from multiprocessing.shared_memory import SharedMemory
 import os
 import threading
@@ -308,12 +309,16 @@ def _make_render_client():
         def _start(self):
             self.process, self._commands, self._results = start()
             self._started = time.monotonic()
-            threading.Thread(target=self._listen, args=(self._results,), daemon=True).start()
+            threading.Thread(target=self._listen, args=(self.process, self._results), daemon=True).start()
 
-        def _listen(self, results):
-            # recv blocks in a read that releases the GIL; the signal hops to the UI thread.
+        def _listen(self, process, results):
+            # wait and recv block without holding the GIL; the signal hops to the UI thread.
             while True:
                 try:
+                    # Windows keeps copies of the pipe ends here until the new process collects them. If it
+                    # dies before that, the pipe never reports an end of file: only the exit tells.
+                    if results not in wait([results, process.sentinel]) and not results.poll():
+                        raise EOFError
                     message = results.recv()
                     if message[0] == "page":
                         _, doc_id, page, scale, width, height, seconds = message

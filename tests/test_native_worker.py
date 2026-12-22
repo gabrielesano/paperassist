@@ -1,6 +1,7 @@
 """The render process: its replacing queue and the real spawned process over pipes."""
 import contextlib
 import io
+import multiprocessing
 from multiprocessing.shared_memory import SharedMemory
 import os
 from queue import SimpleQueue
@@ -418,6 +419,15 @@ class RenderRecoveryTests(QtTestCase):
         doc_id = client.open(self.data(2))  # before the client has noticed
         self.assertIn(doc_id, client._shm)
         self.draw(client, (doc_id, 0))
+
+    def test_a_process_lost_while_starting_is_replaced_even_if_its_pipe_stays_open(self):
+        kept = []  # as on Windows, where both ends stay open here until the new process collects them
+        with patch.object(type(multiprocessing.Pipe()[0]), "close", lambda end: kept.append(end)):
+            client = self.make_client()
+        self.assertEqual(len(kept), 2)
+        self.kill(client)
+        self.draw(client, (client.open(self.data(2)), 0))
+        self.assertEqual(self.changes, [True])
 
     def test_documents_closed_around_a_crash_leave_no_shared_memory(self):
         client = self.make_client()
